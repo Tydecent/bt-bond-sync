@@ -262,3 +262,56 @@ fn equivalent_previews_and_stable_refusals() {
         6,
     );
 }
+
+#[test]
+fn desktop_commands_show_names_and_accept_one_number() {
+    let (listing, _) = run(&["devices", HIVE], 0);
+    assert!(listing.contains("1.  Desk Keyboard"));
+    assert!(listing.contains("2.  蓝牙耳机"));
+    assert!(listing.contains("Travel Mouse"));
+    assert!(
+        !listing.contains("Unpaired scan result")
+            && !listing.contains("bad")
+            && !listing.contains("[LinkKey]")
+    );
+    assert!(!listing.contains("ControlSet"));
+    run(&["add", HIVE, "0", "--dry-run"], 2);
+    run(&["add", HIVE, "55", "--dry-run"], 2);
+    run(&["add", HIVE, "1", "--bluez-dir", "/tmp"], 2);
+    run(&["add", HIVE, "3", "--dry-run"], 5);
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    fs::set_permissions(t.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let a = t.path().join("10:20:30:40:50:60");
+    fs::create_dir(&a).unwrap();
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o700)).unwrap();
+    let before = tree(t.path());
+    for n in ["1", "2", "4"] {
+        let (s, _) = run(
+            &[
+                "add",
+                HIVE,
+                n,
+                "--dry-run",
+                "--bluez-dir",
+                t.path().to_str().unwrap(),
+            ],
+            0,
+        );
+        assert!(s.contains("新增配对") && s.contains("仅预览") && !s.contains("已连接"));
+    }
+    run(
+        &[
+            "add",
+            HIVE,
+            "5",
+            "--dry-run",
+            "--bluez-dir",
+            t.path().to_str().unwrap(),
+        ],
+        5,
+    );
+    assert!(tree(t.path()) == before);
+}

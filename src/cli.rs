@@ -3,7 +3,7 @@ use crate::{
     SyncError::*,
     bond::*,
     files::{self, BluezStore, Pair},
-    plan, report, service,
+    plan, quick, report, service,
     source::{self, SourceSpec},
     transaction::{self, TxnId},
 };
@@ -18,7 +18,8 @@ use std::{
 #[command(
     name = "bt-bond-sync",
     version,
-    about = "只读提取 Windows 配对记录，预览并安全导入 BlueZ"
+    about = "把 Windows 蓝牙设备添加到 Ubuntu",
+    after_help = "快速开始（分区名和设备编号以实际输出为准）\n  sudo bt-bond-sync partitions\n  sudo bt-bond-sync devices nvme0n1p3\n  sudo bt-bond-sync add nvme0n1p3 1"
 )]
 struct Cli {
     #[arg(short,long,global=true,action=clap::ArgAction::Count)]
@@ -30,6 +31,29 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// 第一步  查找 Windows 系统分区
+    Partitions,
+    /// 第二步  列出 Windows 已配对设备及编号，自动临时只读挂载
+    Devices {
+        #[arg(value_name = "分区名")]
+        source: PathBuf,
+    },
+    /// 第三步  确认后添加设备到 Ubuntu，并尝试连接
+    #[command(alias = "import")]
+    Add {
+        #[arg(value_name = "分区名")]
+        source: PathBuf,
+        #[arg(value_name="设备编号",value_parser=clap::value_parser!(u32).range(1..))]
+        number: u32,
+        /// 允许该设备主动连接，仅对自己信任的设备使用
+        #[arg(long)]
+        trust: bool,
+        /// 只预览，不更改 Ubuntu 或尝试连接
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, requires = "dry_run", value_name = "DIR")]
+        bluez_dir: Option<PathBuf>,
+    },
     /// 列出块设备和实际挂载，不挂载分区
     Discover,
     /// 读取脱敏的 Windows 配对清单
@@ -143,7 +167,7 @@ struct DeviceConfig {
     #[serde(flatten)]
     policy: Policy,
 }
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub windows_le_subkey: Option<String>,
@@ -253,7 +277,15 @@ pub fn run() -> Result<()> {
             report(e);
             return Ok(());
         }
-        Err(_) => return Err(Usage("参数缺失、无效或互斥，请用 --help 查看用法")),
+        Err(e) if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            report(e);
+            return Err(Usage("请先运行 sudo bt-bond-sync partitions"));
+        }
+        Err(_) => {
+            return Err(Usage(
+                "请检查参数，用 --help 查看用法。添加设备示例：sudo bt-bond-sync add nvme0n1p3 1",
+            ));
+        }
     };
     if cli.verbose > 2 {
         return Err(Usage("-v 最多两级"));
@@ -267,6 +299,22 @@ pub fn run() -> Result<()> {
         ))
     }
     match cli.command {
+        Action::Partitions => source::partitions(),
+        Action::Devices { source } => quick::devices(&source, &policies),
+        Action::Add {
+            source,
+            number,
+            trust,
+            dry_run,
+            bluez_dir,
+        } => quick::add(
+            &source,
+            number,
+            trust,
+            dry_run,
+            bluez_dir.as_deref(),
+            &policies,
+        ),
         Action::Discover => source::discover(),
         Action::Inspect { source, mount } => plan::inspect(&source.load(&cfg, mount)?, &policies),
         Action::Plan(p) => preview(p, &cfg, &policies, false, false),

@@ -57,6 +57,8 @@ struct Block {
     #[serde(rename = "maj:min")]
     dev: String,
     fstype: Option<String>,
+    size: u64,
+    label: Option<String>,
 }
 impl Block {
     fn kind(&self) -> String {
@@ -76,8 +78,9 @@ fn blocks() -> Result<Vec<Block>> {
             "--json",
             "--paths",
             "--list",
+            "--bytes",
             "--output",
-            "NAME,MAJ:MIN,FSTYPE",
+            "NAME,MAJ:MIN,FSTYPE,SIZE,LABEL",
         ])
         .output()
         .map_err(|e| TABLE.io(e))?;
@@ -178,6 +181,94 @@ pub fn check_destination(file: &File) -> Result<()> {
     Ok(())
 }
 
+// Probe unmounted volumes with ntfsls's read-only reader. Never force
+// recovery, mount candidate volumes, or print directory contents.
+fn windows_status(b: &Block, table: &[Mount]) -> Option<&'static str> {
+    if b.kind() == "bitlocker" {
+        return Some("BitLocker 已锁定");
+    }
+    if b.eligible().is_err() {
+        return None;
+    }
+    let mounts: Vec<_> = table.iter().filter(|m| m.matches(b)).collect();
+    if mounts.iter().any(|m| m.writable) {
+        return Some("可写挂载，请先安全卸载");
+    }
+    if !mounts.is_empty() {
+        return Some(if mounts.iter().any(|m| at_mount(m, table).is_ok()) {
+            "已找到 Windows（只读）"
+        } else {
+            "未确认 Windows，请检查挂载和权限"
+        });
+    }
+    if crate::files::root()
+        && block_id(&b.name).is_ok_and(|id| id == b.dev)
+        && let Ok(out) = command("/usr/bin/ntfsls")
+            .args(["-a", "-s", "-p", "/Windows/System32/config"])
+            .arg(&b.name)
+            .output()
+    {
+        if out.status.success() {
+            return out
+                .stdout
+                .split(|&c| c == b'\n')
+                .any(|s| s.eq_ignore_ascii_case(b"SYSTEM"))
+                .then_some("已找到 Windows");
+        }
+        if out.status.code() == Some(3) {
+            return None;
+        }
+    }
+    Some("NTFS 候选，尚未确认")
+}
+pub fn partitions() -> Result<()> {
+    let table = mount_table()?;
+    let mut rows = vec![];
+    for b in blocks()? {
+        let Some(status) = windows_status(&b, &table) else {
+            continue;
+        };
+        let label = b
+            .label
+            .as_deref()
+            .and_then(crate::bond::display_name)
+            .unwrap_or_else(|| "无卷标".into());
+        let name = b
+            .name
+            .strip_prefix("/dev")
+            .unwrap_or(&b.name)
+            .display()
+            .to_string();
+        report(format!(
+            "{name:<16} {:>7.1} GiB    {label}    {status}",
+            b.size as f64 / 1073741824.0
+        ));
+        rows.push((name, status));
+    }
+    if rows.is_empty() {
+        return Err(Source(
+            "没有找到 Windows 系统分区，请确认系统盘已连接并解锁",
+        ));
+    }
+    let confirmed: Vec<_> = rows
+        .iter()
+        .filter(|(_, s)| s.starts_with("已找到"))
+        .collect();
+    if !crate::files::root() {
+        report("加 sudo 可只读检查未挂载分区里是否有 Windows。")
+    }
+    let next = if confirmed.len() == 1 {
+        &confirmed[0].0
+    } else {
+        "分区名"
+    };
+    report(format!(
+        "下一步   sudo {} devices {next}",
+        crate::quick::invocation()
+    ));
+    Ok(())
+}
+
 pub fn discover() -> Result<()> {
     let table = mount_table()?;
     for b in blocks()? {
@@ -266,24 +357,30 @@ fn choose<'a>(
     }
     matches.pop_first().map(|(_, v)| v).ok_or(MISSING)
 }
-fn parse(file: OpenedHive, path: &Path, set: Option<u16>) -> Result<BondInventory> {
-    warn("Windows 关机及卷状态未知，正在校验 SYSTEM 一致性");
+fn parse(file: OpenedHive, path: &Path, set: Option<u16>, guided: bool) -> Result<BondInventory> {
+    if guided {
+        warn("无法自动确认 Windows 已完全关机。若 Windows 正在休眠，请先完整关机。")
+    } else {
+        warn("Windows 关机及卷状态未知，正在校验 SYSTEM 一致性");
+    }
     let inv = read_bonds(&file, set)?;
     let table = mount_table()?;
     let m = actual(&file.0, &table)?;
     if m.ntfs() {
         m.verify(&table)?
     }
-    report(format!(
-        "source={} ControlSet{:03} ({})",
-        path.display(),
-        inv.set,
-        if set.is_some() {
-            "explicit"
-        } else {
-            "Select\\Current"
-        }
-    ));
+    if !guided {
+        report(format!(
+            "source={} ControlSet{:03} ({})",
+            path.display(),
+            inv.set,
+            if set.is_some() {
+                "explicit"
+            } else {
+                "Select\\Current"
+            }
+        ));
+    }
     Ok(inv)
 }
 fn cleanup<T>(
@@ -298,7 +395,7 @@ fn cleanup<T>(
     }
     result
 }
-fn temporary(b: &Block, set: Option<u16>) -> Result<BondInventory> {
+fn temporary(b: &Block, set: Option<u16>, guided: bool) -> Result<BondInventory> {
     require_root()?;
     b.eligible()?;
     if !Path::new("/usr/sbin/mount.ntfs-3g").is_file() {
@@ -353,7 +450,7 @@ fn temporary(b: &Block, set: Option<u16>) -> Result<BondInventory> {
         {
             return Err(TABLE);
         }
-        parse(at_mount(m, &table)?, &b.name, set)
+        parse(at_mount(m, &table)?, &b.name, set, guided)
     })();
     cleanup(
         result,
@@ -363,6 +460,17 @@ fn temporary(b: &Block, set: Option<u16>) -> Result<BondInventory> {
     )
 }
 pub fn load(spec: &SourceSpec, mount: bool, set: Option<u16>) -> Result<BondInventory> {
+    load_inner(spec, mount, set, false)
+}
+pub fn load_for_desktop(spec: &SourceSpec) -> Result<BondInventory> {
+    load_inner(spec, matches!(spec, SourceSpec::Partition(_)), None, true)
+}
+fn load_inner(
+    spec: &SourceSpec,
+    mount: bool,
+    set: Option<u16>,
+    guided: bool,
+) -> Result<BondInventory> {
     let table = mount_table()?;
     let (file, path) = match spec {
         SourceSpec::Snapshot(path) => {
@@ -393,7 +501,7 @@ pub fn load(spec: &SourceSpec, mount: bool, set: Option<u16>) -> Result<BondInve
             }
             if list.is_empty() {
                 if mount {
-                    return temporary(&b, set);
+                    return temporary(&b, set, guided);
                 }
                 return Err(Source("分区未挂载，请先只读挂载或显式使用 --mount"));
             }
@@ -419,7 +527,7 @@ pub fn load(spec: &SourceSpec, mount: bool, set: Option<u16>) -> Result<BondInve
             choose(candidates, &table)?
         }
     };
-    parse(file, &path, set)
+    parse(file, &path, set, guided)
 }
 
 #[cfg(test)]
@@ -431,6 +539,8 @@ mod tests {
             name: "/dev/test-fixture".into(),
             dev: "254:21".into(),
             fstype: Some("BitLocker".into()),
+            label: None,
+            size: 1000,
         };
         assert_eq!(b.eligible().unwrap_err(), ENCRYPTED);
         let mounts = [false, true].map(|writable| Mount {

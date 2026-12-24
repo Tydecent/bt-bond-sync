@@ -1,8 +1,53 @@
 # bt-bond-sync
 
-在同一台 Windows / Ubuntu 双系统电脑上，将 **Windows 已有配对单向导入 Ubuntu BlueZ**。两端必须使用同一块蓝牙适配器。整个过程在本机离线进行。程序只读 Windows，默认预览，不会启动自动同步任务。重新配对可能使另一端的记录失效。
+把同一台双系统电脑上 Windows 已配对的蓝牙设备添加到 Ubuntu。**只读 Windows，只修改 Ubuntu 的配对记录**。不需要填写 MAC 地址、复制密钥或编写配置。
 
-**先准备有线键盘、鼠标或其他可用输入。** 提交和回滚期间蓝牙会短暂断开。首次操作请逐设备核对，避免直接使用 `--all`。本项目已经做过隔离测试，真实键鼠、真实 Windows 卷和双系统切换仍**未验证**。
+## 三步添加设备
+
+先在 Windows 确认设备能用，完整关机后进入 Ubuntu，打开「设置 → 蓝牙」。两边要使用同一个蓝牙适配器。请先准备有线键鼠或笔记本自带的输入设备，添加时蓝牙会短暂断开。
+
+已在本项目目录构建完成时，打开终端，逐条执行以下命令。第一次自行构建请看[安装](#安装与权限)。
+
+**1. 找到 Windows 系统分区**
+
+```bash
+sudo ./target/release/bt-bond-sync partitions
+```
+
+选标有「已找到 Windows」的分区。这台电脑使用 `nvme0n1p3`，卷标为 `OS`。若只显示「NTFS 候选」，请确认分区名，不要选恢复分区。
+
+**2. 查看 Windows 已配对设备**
+
+```bash
+sudo ./target/release/bt-bond-sync devices nvme0n1p3
+```
+
+找到你的键盘、鼠标或耳机，记住名称左侧的编号。名称缺失时会显示设备地址。编号不写入磁盘，若在 Windows 重新配对过，请重新查看列表。
+
+**3. 添加设备并尝试连接**
+
+```bash
+sudo ./target/release/bt-bond-sync add nvme0n1p3 1
+```
+
+将最后的 `1` 换成你看到的编号。打开设备并唤醒它，不要重新进入配对模式。核对名称、地址和提示，输入 `y` 确认。直接回车会取消。程序自动只读挂载并清理本次挂载，备份有变化的文件，加载配对并尝试连接。每次只添加一台设备。
+
+- **已连接**。可直接使用，也可在 Ubuntu「设置 → 蓝牙」中管理。
+- **已识别配对，当前未连接**。确认设备通电、靠近电脑并切换到原来在 Windows 用的通道。在「设置 → 蓝牙」中点设备名称，再点「连接」。请先不要删除配对。自己的键鼠如需主动回连，可在第三条命令末尾加 `--trust`，确认后会将其设为受信任。
+- **未确认加载**。请检查 Ubuntu 蓝牙开关、适配器和服务。配对文件可能已经保存，程序会给出事务编号。若服务启动失败，参见[故障恢复](#备份回滚与故障恢复)。
+- **提示可写挂载、休眠或 BitLocker**。请关闭正在访问该盘的程序，安全卸载自行挂载的卷，或先在 Windows 完整关机。加密卷需自行合法解锁后只读提供。不要强制挂载或修复。
+- **只想预览**。在第三条命令末尾加 `--dry-run`，会读取 Windows，不修改 Ubuntu 或发起连接。
+
+### 简易添加的适用范围
+
+`add` 会为系统中已有的同一适配器新增或更新设备，保留原有名称和别名，缺名称时补入 Windows 的显示名。只用地址匹配。没有自动信任、解除阻止或重新配对。添加后通过 BlueZ 的 D-Bus 接口核对适配器地址、配对和连接状态。蓝牙设置的最终显示与硬件连接需要实机验证。
+
+Windows 有时只保存部分配对信息。`add` 会提示需要确认的兼容设置。**与实际配对方式不符时请回车取消**。例如，经典蓝牙配对时输入过 PIN 或核对过数字，就不要接受免 PIN 的兼容设置。可以在 Ubuntu 先正常配对一次，再到 Windows 配对并完整关机，重试以上步骤。
+
+- 经典蓝牙有现存配对时，确认后沿用原类型及 PIN 长度。新记录缺少对应信息时，提供未认证、无 PIN 的兼容选项（Type 4、PINLength 0）。
+- 新低功耗记录按电脑主动连接外设处理。缺认证结果时只提供未认证的加密模式，不将 MITM 请求解释为认证成功。仅 Windows 有签名键时不创建签名段。有旧 IRK 时要求证据匹配，没有可对照记录时提供逆序兼容选项。此布局并非所有设备通用，可能无法重连。
+- 兼容设置是需用户确认的导入策略，不能证明 Windows 原配对的安全属性。已有安全级别不得降低。身份、签名或配对冲突仍会拒绝。需要完全按已验证元数据导入时请使用下文的严格模式，或用 `--config` 显式提供逐设备证据。
+- 也可使用 `/dev/nvme0n1p3`、已有的只读挂载点或带路径的 SYSTEM 副本代替简写分区名。副本须由自己合法取得。`devices` 和 `add` 的来源均取自位置参数，真正的添加只写入系统 BlueZ 目录。
 
 ## 安装与权限
 
@@ -14,12 +59,13 @@ rustup toolchain install 1.95.0 --profile minimal --component rustfmt --componen
 cargo build --locked --release
 sudo install -o root -g root -m 0755 target/release/bt-bond-sync /usr/local/bin/bt-bond-sync
 bt-bond-sync --help
-bt-bond-sync discover
 ```
 
-普通用户可执行有读取权限的清单和预览。默认 BlueZ 和事务目录通常只有 root 能读。程序不调用 sudo，不要设置 setuid。生产提交、临时挂载和恢复写入需要 root 及相应系统权限。程序仅在固定系统路径运行子进程，清除继承环境，无 shell 拼接。
+安装后，以上三条命令中的 `./target/release/bt-bond-sync` 可以简写成 `bt-bond-sync`。普通用户可执行有读取权限的清单和预览。默认 BlueZ 和事务目录通常只有 root 能读。程序不调用 sudo，不要设置 setuid。生产提交、临时挂载和恢复写入需要 root 及相应系统权限。程序仅在固定系统路径运行子进程，清除继承环境，无 shell 拼接。
 
-## 在这台电脑上操作
+## 高级用法 · 严格模式
+
+日常使用到上面的第三步即可。以下保留原来手动核对元数据、逐字段预览和批量操作的工作流。
 
 1. 在 Ubuntu 中先配对目标设备并确认能够输入。记录 `bluetoothctl list` 显示的适配器地址和 `bluetoothctl devices Paired` 显示的设备身份地址。保留 Ubuntu 记录。
 2. 启动 Windows，使用同一适配器配对并测试。完整关闭 Windows，再进入 Ubuntu。避免快速启动、休眠和混合关机。不要通过清除休眠文件或强制修复 NTFS 来继续。
@@ -58,7 +104,7 @@ bluetoothctl info "$peer"
 6. 测试键盘和鼠标。原服务若处于 inactive，工具会保留该状态。需要加载时可手动执行 `sudo systemctl start bluetooth.service`，尊重已有的屏蔽设置。只对本轮手工创建的挂载执行 `sudo umount "$mnt" && sudo rmdir "$mnt"`。不要卸载原有挂载。
 7. 依次启动 Windows 和 Ubuntu，分别确认能重连并输入，期间不删除或重新配对设备。回滚请在独立试验轮次进行，避免设备使用后签名计数已变化导致回滚被拒绝。
 
-## 来源与选择器
+## 严格模式的来源与选择器
 
 | 操作 | 行为 |
 |---|---|
@@ -69,7 +115,7 @@ bluetoothctl info "$peer"
 | `rollback TXN_ID`、`recover TXN_ID` | 默认只读预览。显式加 `--commit` 才执行 |
 
 - `--windows-root DIR` 为实际只读挂载点，`--partition DEV` 为真实 NTFS 块设备，`--hive FILE` 为一致的 SYSTEM 普通文件副本。三者互斥。默认查找唯一已挂载的只读 Windows 安装，同卷按设备身份去重。可写 NTFS 上的副本也会被拒绝。BitLocker 请用已合法解锁的只读来源。
-- 只想先看未挂载的分区，可运行 `sudo /usr/local/bin/bt-bond-sync inspect --partition /dev/nvme0n1p3 --mount`。仅 `inspect` 和 `apply --commit` 可与命令行显式 `--partition DEV --mount` 连用。临时挂载在私有命名空间中使用 `ro,norecover,nosuid,nodev,noexec`，解析后先清理，再进入事务。预览需要已有只读挂载或离线副本。程序不接管用户已有的挂载。
+- 只想先看未挂载的分区，可运行 `sudo /usr/local/bin/bt-bond-sync inspect --partition /dev/nvme0n1p3 --mount`。在严格模式中仅 `inspect` 和 `apply --commit` 可与命令行显式 `--partition DEV --mount` 连用。临时挂载在私有命名空间中使用 `ro,norecover,nosuid,nodev,noexec`，解析后先清理，再进入事务。预览需要已有只读挂载或离线副本。程序不接管用户已有的挂载。
 - 核验 `Windows/System32/config/SYSTEM` 的大小、主 hive 标记、校验和、序号、根节点和解析诊断。拒绝已知 dirty 或休眠状态，未知时会警告。只读挂载成功不能证明 Windows 已完整关闭。不重放日志，不恢复删除记录。按 `Select\Current` 选择，`--control-set 1..999` 可显式指定现存集。不会自动回退。
 - `--adapter MAC` 限定适配器。显式设备在多个适配器命中时必须指定。MAC 接受 12 位十六进制或六组冒号形式。`--transport auto|classic|le` 默认 auto。`--all` 按同 MAC 适配器匹配，仅 Linux 存在的设备会列出并跳过。
 - 默认仅更新已有 `/var/lib/bluetooth/<适配器>/<设备>/info`。可用 `--bluez-dir DIR` 选择存储根。`--create` 要求显式一个适配器、一个设备、已存在且可信的 Linux 适配器目录和完整元数据。不自动设置 Trusted，不动缓存或控制器隐私策略。
@@ -152,6 +198,8 @@ sudo /usr/local/bin/bt-bond-sync recover "$txn" --commit
 ## 验证范围
 
 按 [PROMPT.md](PROMPT.md) 的数据契约支持 BlueZ **5.55、5.64、5.72、5.83、5.85、5.88**。5.55 写 SlaveLongTermKey，较新版本同时维护 PeripheralLongTermKey 和 SlaveLongTermKey。版本号识别无法验证发行版补丁。参考 [BlueZ 5.85 的持久化实现](https://github.com/bluez/bluez/blob/5.85/src/adapter.c)、[systemctl 屏蔽语义](https://man7.org/linux/man-pages/man1/systemctl.1.html) 和 [ntfs-3g 挂载选项](https://manpages.ubuntu.com/manpages/noble/en/man8/ntfs-3g.8.html)。
+
+简易模式分区检查参照 [ntfsls 的只读打开方式](https://github.com/tuxera/ntfs-3g/blob/edge/ntfsprogs/ntfsls.c)，设备加载和连接参照 [BlueZ 5.85 的设备实现](https://github.com/bluez/bluez/blob/5.85/src/device.c)。
 
 本机检测到 `bluetoothd --version` 为 **5.85**。设备类别只在合成数据上覆盖 Classic、BLE、双模。未使用真实配对记录。其他 Windows 驱动布局、跨版本 IRK 通用顺序、Windows 离线签名计数、真实临时挂载、系统服务停启、实机键鼠重连及实机回滚均**未验证**。详见 [验收记录](VALIDATION.md) 和 [合成样本生成说明](tests/fixtures/README.md)。
 

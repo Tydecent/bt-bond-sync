@@ -4,6 +4,7 @@ mod cli;
 mod files;
 mod hive;
 mod plan;
+mod quick;
 mod service;
 mod source;
 mod transaction;

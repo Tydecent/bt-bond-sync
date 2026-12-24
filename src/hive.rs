@@ -190,6 +190,41 @@ fn read_le(inv: &mut BondInventory, adapter: Mac, subkey: Mac, node: &Node) -> R
     }
     Ok(())
 }
+fn friendly_name(v: &RegistryValue) -> Option<String> {
+    let len = v.detail.data_size_raw() & 0x7fff_ffff;
+    if len == 0 || len > 512 {
+        return None;
+    }
+    match v.detail.data_type_raw() {
+        1 => {
+            if let CellValue::String(s) = content(v, 1, len).ok()? {
+                display_name(&s)
+            } else {
+                None
+            }
+        }
+        3 => {
+            let CellValue::Binary(bytes) = content(v, 3, len).ok()? else {
+                return None;
+            };
+            if let Ok(s) = std::str::from_utf8(&bytes)
+                && let Some(name) = display_name(s)
+            {
+                return Some(name);
+            }
+            if !bytes.len().is_multiple_of(2) || !bytes.ends_with(&[0, 0]) {
+                return None;
+            }
+            let words: Vec<_> = bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            display_name(&String::from_utf16(&words).ok()?)
+        }
+        _ => None,
+    }
+}
+
 fn parse_tree(parser: &mut Parser, control_set: Option<u16>) -> Result<BondInventory> {
     let mut root = parser.get_root_key().map_err(|_| Hive)?.ok_or(Hive)?;
     let mut top = children(parser, &mut root)?;
@@ -207,7 +242,7 @@ fn parse_tree(parser: &mut Parser, control_set: Option<u16>) -> Result<BondInven
     let mut node = top
         .remove(&format!("controlset{set:03}"))
         .ok_or(Source("所选 ControlSet 不存在"))?;
-    for name in ["services", "bthport", "parameters", "keys"] {
+    for name in ["services", "bthport", "parameters"] {
         node = children(parser, &mut node)?
             .remove(name)
             .ok_or(Source("所选 ControlSet 无 BTHPORT 配对树"))?
@@ -216,6 +251,26 @@ fn parse_tree(parser: &mut Parser, control_set: Option<u16>) -> Result<BondInven
         set,
         ..Default::default()
     };
+    let mut parameters = children(parser, &mut node)?;
+    node = parameters.remove("keys").ok_or(Source(
+        "Windows 中没有蓝牙配对记录，请先在 Windows 配对设备",
+    ))?;
+    // The Devices tree also contains unpaired scan results. Only use names
+    // as presentation metadata for records independently found under Keys.
+    if let Some(mut devices) = parameters.remove("devices") {
+        for (name, device) in children(parser, &mut devices)? {
+            let Ok(mac) = parse_mac(&name) else { continue };
+            let Ok(fields) = values(&device) else {
+                continue;
+            };
+            if let Some(label) = ["name", "lename"]
+                .into_iter()
+                .find_map(|k| fields.get(k).and_then(friendly_name))
+            {
+                inv.names.insert(mac, label);
+            }
+        }
+    }
     for (name, mut node) in children(parser, &mut node)? {
         let Ok(adapter) = parse_mac(&name) else {
             warn("跳过未验证的适配器布局");

@@ -203,6 +203,26 @@ pub struct BondInventory {
     pub adapters: std::collections::BTreeSet<Mac>,
     pub records: Vec<WinBond>,
     pub rejected: Vec<RejectedRecord>,
+    pub names: std::collections::BTreeMap<Mac, String>,
+}
+
+// Device names and volume labels are untrusted display text. Keep them
+// single-line and safe for both terminals and a GKeyFile string.
+pub fn display_name(raw: &str) -> Option<String> {
+    let name = raw.trim_end_matches('\0').trim();
+    if name.is_empty()
+        || name.len() > 248
+        || name.chars().any(|c| {
+            c.is_control()
+                || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200e}'|'\u{200f}')
+        })
+    {
+        return None;
+    }
+    if name.chars().filter(char::is_ascii_hexdigit).count() >= 32 {
+        return None;
+    }
+    Some(name.to_owned())
 }
 
 #[cfg(test)]

@@ -229,6 +229,80 @@ impl Ini {
             _ => Err(BAD),
         }
     }
+
+    // Only used for the explicitly confirmed, single-device desktop command.
+    // The strict plan/apply policy is unchanged. Never raise a security level
+    // from missing Windows metadata or replace conflicting identity evidence.
+    pub fn desktop_policy(
+        &mut self,
+        mut p: Policy,
+        classic: Option<&Key16>,
+        le: Option<&LeData>,
+        name: &str,
+        trust: bool,
+    ) -> Result<Policy> {
+        if matches!(self.get("General", "Blocked"), Some("true" | "1")) {
+            return Err(Reject("Ubuntu 已阻止这台设备，请先在蓝牙设置中解除阻止"));
+        }
+        if self.get("General", "Name").is_none_or(str::is_empty) {
+            self.put("General", "Name", &name.replace('\\', "\\\\"));
+        }
+        if trust && !matches!(self.get("General", "Trusted"), Some("true" | "1")) {
+            self.put("General", "Trusted", "true");
+        }
+        if let Some(key) = classic
+            && p.classic_type.is_none()
+        {
+            if self.has("LinkKey") {
+                if self.key("LinkKey")? != *key && !p.reuse_classic_metadata {
+                    self.warnings
+                        .push("将沿用 Ubuntu 原来的配对方式。只有两边使用相同方式配对时才继续。");
+                    p.reuse_classic_metadata = true;
+                }
+            } else if !p.reuse_classic_metadata {
+                // Windows' classic named value has no assurance metadata.
+                // Use the unauthenticated SSP profile only on explicit opt-in.
+                self.warnings.push("Windows 未提供经典蓝牙的配对方式。按无需 PIN、未验证身份的模式添加。配对时输入过 PIN 或核对过数字请取消。");
+                p.classic_type = Some(4);
+                p.pin_length = Some(0);
+            }
+        }
+        if let Some(d) = le {
+            if p.le_role.is_none()
+                && !self.has(CENTRAL)
+                && !self.has(SLAVE)
+                && !self.has(PERIPHERAL)
+            {
+                p.le_role = Some(Role::Central);
+            }
+            if d.auth.is_none()
+                && p.le_auth.is_none()
+                && !self.has(CENTRAL)
+                && !self.has(SLAVE)
+                && !self.has(PERIPHERAL)
+            {
+                self.warnings.push("Windows 未记录低功耗蓝牙的认证结果。仅按加密、未验证身份的模式添加，要求更高认证的设备可能无法连接。");
+                p.le_auth = Some(
+                    if d.auth_req.unwrap_or_default() & 8 != 0 && d.ediv == 0 && d.rand == 0 {
+                        2
+                    } else {
+                        0
+                    },
+                );
+            }
+            if let Some(raw) = &d.irk
+                && !self.has(IRK)
+                && p.irk_order.is_none()
+                && resolve_irk_order(raw, None, None).is_err()
+            {
+                self.warnings.push("没有可对照的隐私地址记录。将按 Windows 逆序格式导入，使用其他格式的设备可能无法重连。");
+                p.irk_order = Some(IrkOrder::Reverse);
+            }
+            // Existing signing material is still checked by signature().
+            p.allow_encryption_only = true;
+        }
+        Ok(p)
+    }
     pub fn general(&mut self, classic: bool, le: Option<Identity>) -> Result<()> {
         let old = self.identity()?;
         let mut br = classic || self.has("LinkKey");

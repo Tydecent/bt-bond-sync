@@ -14,17 +14,19 @@ classic_type=5
 pin_length=0
 evidence="Synthetic test device"
 TOML
-for mode in plan apply; do
+for mode in plan apply devices add; do
     args=("$mode" --hive tests/fixtures/SYSTEM --bluez-dir "$dir" --config "$dir/policy"
           --adapter 102030405060 --device 223344556688 --create)
     if [ "$mode" = apply ]; then args+=(--dry-run); fi
+    if [ "$mode" = devices ]; then args=(devices tests/fixtures/SYSTEM); fi
+    if [ "$mode" = add ]; then args=(add tests/fixtures/SYSTEM 1 --dry-run --bluez-dir "$dir"); fi
     strace -f -qq -e trace=execve,mount,umount2,unshare -o "$dir/$mode.trace" \
         target/debug/bt-bond-sync "${args[@]}" > "$dir/$mode.out" 2> "$dir/$mode.err"
-    if grep -Eq '(systemctl|/mount"|/umount"|mount\(|umount2\(|unshare\()' "$dir/$mode.trace"; then
+    if grep -Eq '(systemctl|busctl|bluetoothctl|/mount"|/umount"|mount\(|umount2\(|unshare\()' "$dir/$mode.trace"; then
         echo "Unexpected service or mount operation" >&2
         exit 1
     fi
 done
 cmp "$dir/plan.out" "$dir/apply.out"
 cmp "$dir/plan.err" "$dir/apply.err"
-echo "Both previews have identical output and zero service or mount operations."
+echo "Strict previews match. All four fixture commands have zero service, D-Bus or mount operations."

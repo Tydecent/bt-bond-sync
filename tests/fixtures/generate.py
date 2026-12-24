@@ -53,6 +53,14 @@ tree = {
     }),
 }
 
+tree['ControlSet002']['Services']['BTHPORT']['Parameters']['Devices'] = {
+    P: [value('Name', b'Desk Keyboard\0')],
+    Q: [value('Name', '蓝牙耳机'.encode('utf-16le') + b'\0\0')],
+    '400000000004': [value('LEName', b'Travel Mouse\0')],
+    'e234567890ab': [value('Name', b'bad\n[LinkKey]\0')],
+    'aabbccddeeff': [value('Name', b'Unpaired scan result\0')],
+}
+
 # Relative cell offsets start at the HBIN header. A negative size means allocated.
 buf = bytearray(32)
 

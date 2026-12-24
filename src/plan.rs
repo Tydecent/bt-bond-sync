@@ -172,11 +172,73 @@ pub fn inspect(inv: &BondInventory, policies: &ImportPolicy) -> Result<()> {
     }
     Ok(())
 }
+
+pub struct Choice {
+    pub pair: Pair,
+    pub name: String,
+    pub transport: &'static str,
+    pub problem: Option<SyncError>,
+}
+pub fn choices(inv: &BondInventory, policies: &ImportPolicy) -> Result<Vec<Choice>> {
+    // Keep numbering independent of adapter power and Linux pairing state.
+    // Address, never display name, identifies the selected record.
+    Ok(group(inv, policies, Transport::Auto)?
+        .into_iter()
+        .map(|(pair, c)| {
+            let name = inv
+                .names
+                .get(&pair.1)
+                .or_else(|| c.le.iter().find_map(|r| inv.names.get(&r.subkey)))
+                .cloned()
+                .unwrap_or_else(|| format!("蓝牙设备 {}", pair.1));
+            Choice {
+                pair,
+                name,
+                transport: match c.transport() {
+                    "classic" => "经典蓝牙",
+                    "le" => "低功耗蓝牙",
+                    _ => "双模蓝牙",
+                },
+                problem: c.validate().err(),
+            }
+        })
+        .collect())
+}
+
+pub fn desktop_plan(
+    inv: &BondInventory,
+    store: &BluezStore,
+    policies: &ImportPolicy,
+    choice: &Choice,
+    trust: bool,
+) -> Result<Plan> {
+    let pair = choice.pair;
+    let grouped = group(inv, policies, Transport::Auto)?;
+    let candidates = grouped
+        .get(&pair)
+        .ok_or(Reject("设备已变化，请重新查看列表"))?;
+    let (change, fields) = edit(
+        pair,
+        candidates,
+        policies.get(&pair).unwrap_or(&Policy::default()),
+        store,
+        true,
+        Some((&choice.name, trust)),
+    )?;
+    let mut plan = Plan::default();
+    if fields.is_empty() {
+        plan.unchanged.push((pair, change.before))
+    } else {
+        plan.writes.push(change)
+    }
+    Ok(plan)
+}
 pub struct Change {
     pub pair: Pair,
     pub before: Snapshot,
     pub after: Bytes,
 }
+#[derive(Default)]
 pub struct Plan {
     pub writes: Vec<Change>,
     pub unchanged: Vec<(Pair, Snapshot)>,
@@ -225,6 +287,7 @@ fn edit(
     p: &Policy,
     store: &BluezStore,
     create: bool,
+    desktop: Option<(&str, bool)>,
 ) -> Result<(Change, Vec<String>)> {
     c.validate()?;
     let before = store.snapshot(pair)?;
@@ -233,6 +296,19 @@ fn edit(
     }
     let mut ini = Ini::parse(before.data.as_ref().map_or(&[], |b| b.as_slice()))?;
     let kind = c.identity(pair, p, &ini)?;
+    let suggested;
+    let p = if let Some((name, trust)) = desktop {
+        suggested = ini.desktop_policy(
+            p.clone(),
+            c.classic.first().copied(),
+            c.le.first().map(|l| &l.data),
+            name,
+            trust,
+        )?;
+        &suggested
+    } else {
+        p
+    };
     ini.general(!c.classic.is_empty(), kind)?;
     if let Some(key) = c.classic.first() {
         ini.classic(key, p)?
@@ -246,12 +322,16 @@ fn edit(
             store.version.as_deref().unwrap_or("unknown"),
         )?;
     }
-    if !c.bad.is_empty() {
+    if !c.bad.is_empty() && desktop.is_none() {
         ini.warnings.push("排除 IRK-only 影子")
     }
     ini.warnings.dedup();
     for message in &ini.warnings {
-        warn(format!("{}/{} {message}", pair.0, pair.1))
+        if desktop.is_some() {
+            warn(format!("提示  {message}"))
+        } else {
+            warn(format!("{}/{} {message}", pair.0, pair.1))
+        }
     }
     let fields = std::mem::take(&mut ini.changes);
     let after = ini.render()?;
@@ -271,12 +351,7 @@ pub fn build_plan(
     policies: &ImportPolicy,
 ) -> Result<Plan> {
     let groups = group(inv, policies, s.transport)?;
-    let mut plan = Plan {
-        writes: vec![],
-        unchanged: vec![],
-        rows: vec![],
-        errors: vec![],
-    };
+    let mut plan = Plan::default();
     let mut selected = BTreeSet::new();
     let matches = |a| s.adapter.is_none_or(|x| x == a);
     if s.all {
@@ -335,6 +410,7 @@ pub fn build_plan(
             policies.get(&pair).unwrap_or(&Policy::default()),
             store,
             s.create,
+            None,
         ) {
             Ok((w, fields)) if fields.is_empty() => {
                 plan.rows.push(format!("{label} unchanged"));

@@ -850,6 +850,42 @@ mod tests {
     }
 
     #[test]
+    fn guided_import_creates_pairing_with_name_and_explicit_trust() {
+        let inv = read_bonds(
+            &OpenedHive(File::open("tests/fixtures/SYSTEM").unwrap()),
+            None,
+        )
+        .unwrap();
+        let policies = ImportPolicy::new();
+        let choices = crate::plan::choices(&inv, &policies).unwrap();
+        for (n, trust) in [(0, false), (1, true), (3, false)] {
+            let t = tempfile::tempdir().unwrap();
+            let lab = Lab::new(t.path());
+            let c = Fake::default();
+            let choice = &choices[n];
+            let file = lab.store.path_for(choice.pair);
+            if file.exists() {
+                fs::remove_file(&file).unwrap();
+                fs::remove_dir(file.parent().unwrap()).unwrap();
+            }
+            let plan =
+                || crate::plan::desktop_plan(&inv, &lab.store, &policies, choice, trust).unwrap();
+            let id = execute(plan(), &lab.store, &lab.home, &c).unwrap();
+            let info = fs::read_to_string(&file).unwrap();
+            assert!(info.contains(&format!("Name={}", choice.name)));
+            assert_eq!(info.contains("Trusted=true"), trust);
+            assert_eq!(info.contains("[LinkKey]"), n != 3);
+            assert_eq!(info.contains("[LongTermKey]"), n != 1);
+            if n == 3 {
+                assert!(info.contains("AddressType=static"))
+            }
+            assert!(plan().writes.is_empty());
+            resume_at(&lab.home, &id, false, true, &c).unwrap();
+            assert!(!file.parent().unwrap().exists());
+        }
+    }
+
+    #[test]
     fn batch_backups_noop_and_rollback() {
         let t = tempfile::tempdir().unwrap();
         let l = Lab::new(t.path());
