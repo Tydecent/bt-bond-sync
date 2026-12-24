@@ -256,13 +256,11 @@ fn friendly_name(v: &RegistryValue) -> Option<String> {
             {
                 return Some(name);
             }
-            if !bytes.len().is_multiple_of(2) || !bytes.ends_with(&[0, 0]) {
+            let (pairs, remainder) = bytes.as_chunks::<2>();
+            if !remainder.is_empty() || !bytes.ends_with(&[0, 0]) {
                 return None;
             }
-            let words: Vec<_> = bytes
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .collect();
+            let words: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
             display_name(&String::from_utf16(&words).ok()?)
         }
         _ => None,
