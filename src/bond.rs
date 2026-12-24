@@ -106,6 +106,18 @@ impl Key16 {
         v.0.reverse();
         v
     }
+    pub fn usable_evidence(&self) -> bool {
+        self.0 != [0; 16] && self.0 != [0xff; 16]
+    }
+    pub fn matching_order(&self, existing: &Self) -> Option<IrkOrder> {
+        if self == existing {
+            Some(IrkOrder::Direct)
+        } else if self.reversed() == *existing {
+            Some(IrkOrder::Reverse)
+        } else {
+            None
+        }
+    }
 }
 pub struct SecretHex(pub Zeroizing<String>);
 pub fn encode_key(key: &Key16) -> SecretHex {
@@ -127,15 +139,10 @@ pub fn resolve_irk_order(
     existing: Option<&Key16>,
     evidence: Option<IrkOrder>,
 ) -> Result<IrkOrder> {
-    let reverse = raw.reversed();
-    if raw == &reverse {
+    if raw == &raw.reversed() {
         return Ok(IrkOrder::Direct);
     }
-    let inferred = match existing {
-        Some(k) if k == raw => Some(IrkOrder::Direct),
-        Some(k) if k == &reverse => Some(IrkOrder::Reverse),
-        _ => None,
-    };
+    let inferred = existing.and_then(|k| raw.matching_order(k));
     if inferred.is_some() && evidence.is_some() && inferred != evidence {
         return Err(Reject("irk_order 与已有 IRK 证据冲突"));
     }
@@ -204,6 +211,8 @@ pub struct BondInventory {
     pub records: Vec<WinBond>,
     pub rejected: Vec<RejectedRecord>,
     pub names: std::collections::BTreeMap<Mac, String>,
+    // Unscoped Devices metadata. Only fixed, redacted labels, never evidence.
+    pub device_hints: std::collections::BTreeMap<Mac, String>,
 }
 
 // Device names and volume labels are untrusted display text. Keep them

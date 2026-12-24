@@ -48,10 +48,7 @@ fn load(input: &Path) -> Result<BondInventory> {
 fn explain(error: crate::SyncError) -> &'static str {
     match error {
         Reject("多个 LTK 别名内容或类型冲突" | "IRK-only 影子身份冲突") => {
-            "Windows 有多份互相冲突的配对，请先在 Windows 中重新配对"
-        }
-        Reject("缺 Address，需要已有同类型身份或独立配置证据" | "缺少身份类型证据") => {
-            "无法确认设备身份，请先在 Ubuntu 配对一次，再回 Windows 配对并完整关机"
+            "Windows 有多份互相冲突的配对，不能用 Ubuntu 配对消除该冲突"
         }
         Reject("缺少已核实的 le_auth，MITM 请求不能证明认证") => {
             "无法确认新配对的安全级别，已保留 Ubuntu 原配对"
@@ -161,6 +158,9 @@ pub fn add(
         "已选择  {}",
         label(n, choice, inv.adapters.len() > 1)
     ));
+    for detail in &choice.identity_details {
+        report(format!("  {detail}"));
+    }
     if let Some(e) = choice.problem {
         return Err(Reject(explain(e)));
     }

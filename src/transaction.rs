@@ -850,6 +850,51 @@ mod tests {
     }
 
     #[test]
+    fn guided_import_updates_verified_le_identity_and_rolls_back() {
+        let mut inv = read_bonds(
+            &OpenedHive(File::open("tests/fixtures/SYSTEM").unwrap()),
+            None,
+        )
+        .unwrap();
+        let peer = parse_mac("d234567890ab").unwrap();
+        let le = inv
+            .records
+            .iter_mut()
+            .find(|r| r.peer == peer)
+            .unwrap()
+            .le
+            .as_mut()
+            .unwrap();
+        le.kind = None;
+        let policies = ImportPolicy::new();
+        let choices = crate::plan::choices(&inv, &policies).unwrap();
+        let selected = &choices[3];
+        assert_eq!(selected.pair.1, peer);
+        let t = tempfile::tempdir().unwrap();
+        let lab = Lab::new(t.path());
+        let ctl = Fake::default();
+        let file = lab.store.path_for(selected.pair);
+        private_dir(file.parent().unwrap());
+        let before = b"[General]\nName=existing\nAddressType=static\nSupportedTechnologies=LE;\n\
+                       [IdentityResolvingKey]\nKey=0F0E0D0C0B0A09080706050403020100\n\
+                       [LongTermKey]\nKey=101112131415161718191A1B1C1D1E1F\n\
+                       Authenticated=1\nEncSize=16\nEDiv=4660\nRand=72623859790382856\n";
+        fs::write(&file, before).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let plan =
+            || crate::plan::desktop_plan(&inv, &lab.store, &policies, selected, false).unwrap();
+        let id = execute(plan(), &lab.store, &lab.home, &ctl).unwrap();
+        let expected = std::str::from_utf8(before).unwrap().replace(
+            "101112131415161718191A1B1C1D1E1F",
+            "000102030405060708090A0B0C0D0E0F",
+        );
+        assert!(fs::read(&file).unwrap() == expected.as_bytes());
+        assert!(plan().writes.is_empty());
+        resume_at(&lab.home, &id, false, true, &ctl).unwrap();
+        assert!(fs::read(&file).unwrap() == before);
+    }
+
+    #[test]
     fn guided_import_creates_pairing_with_name_and_explicit_trust() {
         let inv = read_bonds(
             &OpenedHive(File::open("tests/fixtures/SYSTEM").unwrap()),

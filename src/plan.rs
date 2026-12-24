@@ -1,13 +1,16 @@
 use crate::{
     Result,
     SyncError::{self, *},
-    bluez::Ini,
+    bluez::{Comparison, Ini, LeEvidence},
     bond::*,
     cli::{ImportPolicy, Policy, Selector},
     files::{BluezStore, Bytes, Pair, Snapshot},
     report, warn,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 #[derive(Default)]
 struct Candidates<'a> {
@@ -111,41 +114,163 @@ impl Candidates<'_> {
         }
         Ok(())
     }
-    fn identity(&self, pair: Pair, p: &Policy, ini: &Ini) -> Result<Option<Identity>> {
+    fn incomplete(&self) -> bool {
+        self.le
+            .iter()
+            .any(|le| le.address.is_none() || le.kind.is_none())
+    }
+    fn windows_details(&self, inv: &BondInventory) -> Vec<String> {
+        let hint = |mac| {
+            let fields = inv.device_hints.get(&mac).map_or("无记录", String::as_str);
+            format!("Devices[{}]={fields}", windows_mac(mac))
+        };
+        self.le
+            .iter()
+            .map(|le| {
+                let mut line = format!(
+                    "Keys[{}] Address={} AddressType={} peer-IRK={}  {}",
+                    windows_mac(le.subkey),
+                    le.address
+                        .map_or_else(|| "missing".into(), |m| m.to_string()),
+                    le.kind.map_or("missing", Identity::name),
+                    match &le.data.irk {
+                        Some(k) if k.usable_evidence() => "有",
+                        Some(_) => "不可用",
+                        None => "无",
+                    },
+                    hint(le.address.unwrap_or(le.subkey)),
+                );
+                if le.address.is_some_and(|a| a != le.subkey) {
+                    line.push_str(&format!("  {}", hint(le.subkey)));
+                }
+                line.push_str("（Devices 仅供诊断）");
+                if le.address.is_none() {
+                    line.push_str(" 子键仅供定位");
+                }
+                line
+            })
+            .collect()
+    }
+    // Both inspect and import check the same fields from the exact target
+    // snapshot, before any desktop defaults or new keys can affect the result.
+    fn checked_info(&self, pair: Pair, p: &Policy, data: Option<&[u8]>) -> Result<Ini> {
+        let mut ini = Ini::parse(data.unwrap_or_default())?;
+        let manual = p.windows_le_subkey.as_deref().map(parse_mac).transpose()?;
+        if let Some(sub) = manual
+            && !self.le.is_empty()
+            && !self.le.iter().any(|l| l.subkey == sub)
+        {
+            return Err(Reject("配置子键与 Windows 记录不匹配"));
+        }
+
         let mut identity = None;
+        let mut source = None;
         for le in &self.le {
-            let manual = p.windows_le_subkey.as_deref().map(parse_mac).transpose()?;
-            if let Some(sub) = manual
-                && !self.le.iter().any(|l| l.subkey == sub)
-            {
-                return Err(Reject("配置子键与 Windows 记录不匹配"));
-            }
-            let supplied = if manual == Some(le.subkey) {
-                p.identity_type
+            let supplied = p.identity_type.filter(|_| manual == Some(le.subkey));
+            let kind = if let (Some(_), Some(kind)) = (le.address, le.kind) {
+                kind
             } else {
-                None
+                let old = ini.le_evidence(&le.data, p)?;
+                report(format!(
+                    "  BlueZ {}/{} info={} AddressType={} LTK及参数={} peer-IRK={} 身份配置={}",
+                    pair.0,
+                    pair.1,
+                    if data.is_some() { "有" } else { "无" },
+                    old.kind.map_or("missing", Identity::name),
+                    if old.ltk == Comparison::Missing {
+                        "无对应角色的配对"
+                    } else {
+                        old.ltk.label()
+                    },
+                    old.irk.label(),
+                    supplied.map_or("无", Identity::name)
+                ));
+                source = Some(if supplied.is_some() {
+                    "--config"
+                } else {
+                    "BlueZ"
+                });
+                complete_identity(le, pair.1, supplied, &old)?
             };
-            let kind = le.kind.or(supplied).ok_or(Reject("缺少身份类型证据"))?;
-            if supplied.is_some_and(|t| t != kind) || identity.is_some_and(|t| t != kind) {
+            if [supplied, le.kind, identity]
+                .into_iter()
+                .flatten()
+                .any(|k| k != kind)
+            {
                 return Err(Reject("身份类型证据冲突"));
             }
-            if le.address.is_none()
-                && supplied.is_none()
-                && (le.subkey != pair.1 || ini.identity()? != Some(kind))
-            {
-                return Err(Reject("缺 Address，需要已有同类型身份或独立配置证据"));
-            }
             kind.check(pair.1)?;
-            identity = Some(kind)
+            identity = Some(kind);
         }
-        Ok(identity)
+        ini.general(!self.classic.is_empty(), identity)?;
+        if let (Some(source), Some(kind)) = (source, identity) {
+            report(format!(
+                "  身份已核验 resolved={} 来源={source}",
+                kind.name()
+            ));
+        }
+        Ok(ini)
     }
 }
-pub fn inspect(inv: &BondInventory, policies: &ImportPolicy) -> Result<()> {
+
+fn complete_identity(
+    le: &WinLeBond,
+    peer: Mac,
+    supplied: Option<Identity>,
+    old: &LeEvidence,
+) -> Result<Identity> {
+    if old.irk == Comparison::Different {
+        return Err(Reject(
+            "Windows 与 BlueZ 的 peer IRK 冲突或无效，不能补全身份",
+        ));
+    }
+    if le
+        .kind
+        .or(supplied)
+        .zip(old.kind)
+        .is_some_and(|(k, old)| k != old)
+    {
+        return Err(Reject("身份类型与 BlueZ AddressType 冲突"));
+    }
+    if let Some(kind) = supplied {
+        return Ok(kind);
+    }
+    // Equal 48-bit values with different types can identify different devices.
+    // Require an actual stored LE bond and a match independent of the address.
+    if let Some(kind) = old.kind
+        && (le.address.is_some() || le.kind.is_some())
+        && le.address.unwrap_or(le.subkey) == peer
+        && old.ltk != Comparison::Missing
+        && (old.irk == Comparison::Same || old.ltk == Comparison::Same)
+    {
+        return Ok(kind);
+    }
+    Err(Reject(identity_help(le)))
+}
+
+fn identity_help(le: &WinLeBond) -> &'static str {
+    match (le.address, le.kind) {
+        (None, None) => {
+            "缺 Address 和 AddressType。仅在 Ubuntu 配对无法补齐，请用 --config 提供独立证据"
+        }
+        (None, _) => {
+            "缺 Address，子键未经确认。Ubuntu 配对仅在地址和类型相同、且设备 IRK 或 LTK 及参数一致时有用。也可用 --config 提供独立证据"
+        }
+        _ if le.data.irk.as_ref().is_none_or(|k| !k.usable_evidence()) => {
+            "缺 AddressType，Windows 无可核对的设备 IRK。Ubuntu 重新配对可能换钥，需同地址配对的明确类型和相同 LTK 及参数，或用 --config 提供独立证据"
+        }
+        _ => {
+            "缺 AddressType。Ubuntu 已有配对须在同适配器、同身份地址下记录明确类型，还需设备 IRK 一致或 LTK 及参数一致。重新配对不能保证解决，也可用 --config 提供独立证据"
+        }
+    }
+}
+
+pub fn inspect(inv: &BondInventory, policies: &ImportPolicy, bluez_dir: &Path) -> Result<()> {
+    let store = std::cell::LazyCell::new(|| BluezStore::open(bluez_dir, None));
     for a in &inv.adapters {
         report(format!("adapter={a} windows={}", windows_mac(*a)))
     }
-    for ((a, p), c) in group(inv, policies, Transport::Auto)? {
+    for (pair @ (a, p), c) in group(inv, policies, Transport::Auto)? {
         let aliases =
             c.le.iter()
                 .map(|r| windows_mac(r.subkey))
@@ -155,17 +280,42 @@ pub fn inspect(inv: &BondInventory, policies: &ImportPolicy) -> Result<()> {
             c.le.first()
                 .and_then(|l| l.kind)
                 .map_or("unknown", Identity::name);
-        let status = match c.validate() {
+        let valid = c.validate();
+        let status = match valid {
             Err(e) => e.to_string(),
-            Ok(_) if c.le.iter().any(|r| r.address.is_none() || r.kind.is_none()) => {
-                "需要身份核验".into()
-            }
+            Ok(_) if c.incomplete() => "Windows 身份字段不完整".into(),
             Ok(_) => "已读取".into(),
         };
         report(format!(
             "adapter={a} device={p} transport={} identity={identity} subkeys={aliases} {status}",
             c.transport()
         ));
+        for detail in c.windows_details(inv) {
+            report(format!("  {detail}"));
+        }
+        if valid.is_ok() && c.incomplete() {
+            let checked = store
+                .as_ref()
+                .map_err(|e| *e)
+                .and_then(|s| s.snapshot(pair))
+                .inspect_err(|_| {
+                    for le in &c.le {
+                        if le.address.is_none() || le.kind.is_none() {
+                            report(format!("  {}", identity_help(le)));
+                        }
+                    }
+                })
+                .and_then(|snapshot| {
+                    c.checked_info(
+                        pair,
+                        policies.get(&pair).unwrap_or(&Policy::default()),
+                        snapshot.data.as_ref().map(|b| b.as_slice()),
+                    )
+                });
+            if let Err(e) = checked {
+                report(format!("  身份未核验  {e}"));
+            }
+        }
         if c.bad.iter().any(|b| b.shadow) {
             warn(format!("{a}/{p} IRK-only 影子，未用来补字段"))
         }
@@ -178,6 +328,7 @@ pub struct Choice {
     pub name: String,
     pub transport: &'static str,
     pub problem: Option<SyncError>,
+    pub identity_details: Vec<String>,
 }
 pub fn choices(inv: &BondInventory, policies: &ImportPolicy) -> Result<Vec<Choice>> {
     // Keep numbering independent of adapter power and Linux pairing state.
@@ -200,6 +351,11 @@ pub fn choices(inv: &BondInventory, policies: &ImportPolicy) -> Result<Vec<Choic
                     _ => "双模蓝牙",
                 },
                 problem: c.validate().err(),
+                identity_details: if c.incomplete() {
+                    c.windows_details(inv)
+                } else {
+                    vec![]
+                },
             }
         })
         .collect())
@@ -294,8 +450,7 @@ fn edit(
     if before.data.is_none() && !create {
         return Err(Reject("目标 info 不存在，默认不创建"));
     }
-    let mut ini = Ini::parse(before.data.as_ref().map_or(&[], |b| b.as_slice()))?;
-    let kind = c.identity(pair, p, &ini)?;
+    let mut ini = c.checked_info(pair, p, before.data.as_ref().map(|b| b.as_slice()))?;
     let suggested;
     let p = if let Some((name, trust)) = desktop {
         suggested = ini.desktop_policy(
@@ -309,7 +464,6 @@ fn edit(
     } else {
         p
     };
-    ini.general(!c.classic.is_empty(), kind)?;
     if let Some(key) = c.classic.first() {
         ini.classic(key, p)?
     }
@@ -456,15 +610,18 @@ mod tests {
         let mut policy = Policy::default();
         let groups = group(&inv, &ImportPolicy::new(), Transport::Le).unwrap();
         let c = &groups[&pair];
-        let empty = Ini::parse(b"").unwrap();
-        assert!(c.identity(pair, &policy, &empty).is_err());
-        let info = Ini::parse(b"[General]\nAddressType=static\n").unwrap();
-        assert!(c.identity(pair, &policy, &info).unwrap() == Some(Identity::Static));
+        assert!(c.checked_info(pair, &policy, None).is_err());
+        let header = b"[General]\nAddressType=static\n";
+        assert!(c.checked_info(pair, &policy, Some(header)).is_err());
+        let info = b"[General]\nAddressType=static\n[LongTermKey]\n\
+                     Key=000102030405060708090A0B0C0D0E0F\nAuthenticated=1\n\
+                     EncSize=16\nEDiv=4660\nRand=72623859790382856\n";
+        assert!(c.checked_info(pair, &policy, Some(info)).is_ok());
         policy.windows_le_subkey = Some("e234567890ab".into());
         policy.identity_type = Some(Identity::Static);
-        assert!(c.identity(pair, &policy, &empty).is_ok());
+        assert!(c.checked_info(pair, &policy, None).is_ok());
         policy.identity_type = Some(Identity::Public);
-        assert!(c.identity(pair, &policy, &empty).is_err())
+        assert!(c.checked_info(pair, &policy, None).is_err())
     }
     #[test]
     fn alias_not_a_target_and_config_cannot_override_address() {

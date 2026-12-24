@@ -122,18 +122,60 @@ impl LeData {
         self.ediv == 0 && self.rand == 0 && self.enc_size == 16
     }
 }
+fn address(v: &RegistryValue) -> Result<Mac> {
+    let n = decode_erand(v)?;
+    if n >> 48 != 0 {
+        return Err(VALUE);
+    }
+    parse_mac(&format!("{n:012x}")).map_err(|_| VALUE)
+}
+
+// Devices has no adapter component and can contain scan results. Show the
+// declared layout for a small allowlist, never dump names or arbitrary data.
+fn device_hint(mac: Mac, fields: &BTreeMap<String, RegistryValue>) -> String {
+    let mut hints = Vec::new();
+    for name in ["LEAddressType", "AddressType", "LEAddress", "Address"] {
+        let Some(v) = fields.get(&name.to_ascii_lowercase()) else {
+            continue;
+        };
+        let ty = v.detail.data_type_raw();
+        let len = v.detail.data_size_raw() & 0x7fff_ffff;
+        let label = match ty {
+            3 => "REG_BINARY",
+            4 => "REG_DWORD",
+            11 => "REG_QWORD",
+            _ => "other",
+        };
+        let value = if name.ends_with("Type") {
+            match dword(v) {
+                Ok(0) => "=0",
+                Ok(1) => "=1",
+                Ok(_) => "=other",
+                Err(_) => "",
+            }
+        } else {
+            match address(v) {
+                Ok(a) if a == mac => "=same",
+                Ok(_) => "=different",
+                Err(_) => "",
+            }
+        };
+        hints.push(format!("{name}:{label}/{len}{value}"));
+    }
+    if hints.is_empty() {
+        "无候选字段".into()
+    } else {
+        hints.join(",")
+    }
+}
+
 fn read_le(inv: &mut BondInventory, adapter: Mac, subkey: Mac, node: &Node) -> Result<()> {
     let vals = values(node)?;
     let address = vals
         .get("address")
-        .map(|v| {
-            let n = decode_erand(v)?;
-            if n >> 48 != 0 {
-                return Err(VALUE);
-            }
-            parse_mac(&format!("{n:012x}")).map_err(|_| VALUE)
-        })
-        .transpose();
+        .map(address)
+        .transpose()
+        .map_err(|_| Reject("Keys.Address 无效，需合法 48 位地址的 REG_QWORD"));
     let kind = vals
         .get("addresstype")
         .map(|v| match dword(v)? {
@@ -141,7 +183,8 @@ fn read_le(inv: &mut BondInventory, adapter: Mac, subkey: Mac, node: &Node) -> R
             1 => Ok(Identity::Static),
             _ => Err(VALUE),
         })
-        .transpose();
+        .transpose()
+        .map_err(|_| Reject("Keys.AddressType 无效，需 REG_DWORD 0 或 1"));
     let peer = address.as_ref().ok().copied().flatten().unwrap_or(subkey);
     let shadow = vals.get("irk").is_some_and(|v| decode_key16(v).is_ok())
         && vals
@@ -255,14 +298,15 @@ fn parse_tree(parser: &mut Parser, control_set: Option<u16>) -> Result<BondInven
     node = parameters.remove("keys").ok_or(Source(
         "Windows 中没有蓝牙配对记录，请先在 Windows 配对设备",
     ))?;
-    // The Devices tree also contains unpaired scan results. Only use names
-    // as presentation metadata for records independently found under Keys.
+    // Use this tree only for presentation and diagnostics of Keys records.
     if let Some(mut devices) = parameters.remove("devices") {
         for (name, device) in children(parser, &mut devices)? {
             let Ok(mac) = parse_mac(&name) else { continue };
             let Ok(fields) = values(&device) else {
+                inv.device_hints.insert(mac, "无法解析".into());
                 continue;
             };
+            inv.device_hints.insert(mac, device_hint(mac, &fields));
             if let Some(label) = ["name", "lename"]
                 .into_iter()
                 .find_map(|k| fields.get(k).and_then(friendly_name))
@@ -424,6 +468,26 @@ mod tests {
         );
         assert_eq!(le.ediv, 4660);
         assert_eq!(le.rand, 72623859790382856);
+    }
+    #[test]
+    fn malformed_identity_is_not_missing_metadata() {
+        for (name, offset, value) in [
+            ("Address", 12, 3u32),
+            ("Address", 4, 7),
+            ("AddressType", 8, 2),
+            ("AddressType", 12, 3),
+        ] {
+            let mut bytes = FIXTURE.to_vec();
+            let p = field(&bytes, name.as_bytes()) + offset;
+            bytes[p..p + 4].copy_from_slice(&value.to_le_bytes());
+            let inv = parse(&bytes).unwrap();
+            let reason = format!("Keys.{name} 无效");
+            assert!(
+                inv.rejected
+                    .iter()
+                    .any(|r| !r.shadow && r.reason.starts_with(&reason))
+            );
+        }
     }
     #[test]
     fn rejects_wrong_vks_including_library_truncation() {

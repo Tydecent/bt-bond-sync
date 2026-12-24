@@ -47,6 +47,8 @@ fn inspect_control_sets_and_redaction() {
         "classic+le",
         "冲突",
         "static",
+        "Address=D2:34:56:78:90:AB AddressType=static",
+        "Address=missing AddressType=static",
     ] {
         assert!(s.contains(expected))
     }
@@ -302,7 +304,7 @@ fn desktop_commands_show_names_and_accept_one_number() {
         );
         assert!(s.contains("新增配对") && s.contains("仅预览") && !s.contains("已连接"));
     }
-    run(
+    let (s, e) = run(
         &[
             "add",
             HIVE,
@@ -313,5 +315,148 @@ fn desktop_commands_show_names_and_accept_one_number() {
         ],
         5,
     );
+    assert!(s.contains("Address=missing AddressType=static") && e.contains("缺 Address，"));
     assert!(tree(t.path()) == before);
+}
+
+#[test]
+fn offline_ble_identity_through_inspect_and_add() {
+    if rustix::process::geteuid().is_root() {
+        return; // Privileged CLI refuses stores under /tmp.
+    }
+    let t = tempfile::tempdir().unwrap();
+    let f = t.path().join("SYSTEM");
+    assert!(
+        Command::new("python3")
+            .args(["tests/fixtures/generate.py", "--identity-fixture"])
+            .arg(&f)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hive = f.to_str().unwrap();
+    let root = t.path().join("bluez");
+    let store = root.to_str().unwrap();
+    let adapter = root.join("10:20:30:40:50:60");
+    let wrong = root.join("10:20:30:40:50:61");
+    for dir in [&root, &adapter, &wrong] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let write_info = |dir: &Path, mac: &str, body: &str| {
+        let device = dir.join(mac);
+        fs::create_dir_all(&device).unwrap();
+        fs::set_permissions(&device, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = device.join("info");
+        fs::write(&file, body).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let preview = |args: &[&str], code| {
+        let before = tree(t.path());
+        let result = run(args, code);
+        assert!(tree(t.path()) == before);
+        result
+    };
+    let inspect = || preview(&["inspect", "--hive", hive, "--bluez-dir", store], 0).0;
+    let add = |n, code| preview(&["add", hive, n, "--dry-run", "--bluez-dir", store], code);
+
+    const X: &str = "FF:11:22:33:44:01";
+    const Y: &str = "FF:11:22:33:44:02";
+    const Z: &str = "FF:11:22:33:44:03";
+    const KEY: &str = "000102030405060708090A0B0C0D0E0F";
+    const REVERSED: &str = "0F0E0D0C0B0A09080706050403020100";
+    const OTHER: &str = "0123456789abcdef0123456789abcdef";
+    let header =
+        "# private-ini-comment\n[General]\nAddressType=static\nSupportedTechnologies=LE;\n";
+    let bond = format!(
+        "{header}[LongTermKey]\nKey={OTHER}\nAuthenticated=1\nEncSize=16\nEDiv=4660\nRand=72623859790382856\n"
+    );
+    let matched = format!("{bond}[IdentityResolvingKey]\nKey={REVERSED}\n");
+
+    // Neither the unscoped metadata, an RPA directory, a cache entry, nor
+    // another adapter's valid matching bond can authorize the import.
+    write_info(&wrong, X, &matched);
+    write_info(&adapter, "40:00:00:00:00:04", &matched);
+    fs::create_dir(adapter.join("cache")).unwrap();
+    fs::write(adapter.join("cache").join(X), &matched).unwrap();
+    let s = inspect();
+    assert!(s.contains("Address=FF:11:22:33:44:01 AddressType=missing"));
+    assert!(s.contains("LEAddressType:REG_DWORD/4=1"));
+    assert!(s.contains("Devices[400000000004]=AddressType:REG_BINARY/16"));
+    assert!(s.contains("Address=missing AddressType=missing"));
+    assert!(!s.contains("resolved="));
+    let (s, e) = add("1", 5);
+    assert!(s.contains("info=无") && e.contains("缺 AddressType") && e.contains("--config"));
+    write_info(&adapter, X, header);
+    assert!(add("1", 5).0.contains("无对应角色的配对"));
+    write_info(&adapter, X, &matched.replace("AddressType=static\n", ""));
+    assert!(add("1", 5).1.contains("缺 AddressType"));
+    write_info(
+        &adapter,
+        X,
+        &matched.replace("SupportedTechnologies=LE;", "SupportedTechnologies=BR/EDR;"),
+    );
+    assert!(add("1", 5).1.contains("SupportedTechnologies 冲突"));
+    write_info(&adapter, X, &bond);
+    assert!(add("1", 5).0.contains("LTK及参数=不一致"));
+
+    // A rotated LTK is expected across pairings. A matching peer IRK
+    // correlates the old bond to Keys.Address, in either byte order.
+    for info in [&matched, &matched.replace(REVERSED, KEY)] {
+        write_info(&adapter, X, info);
+        assert!(inspect().contains("resolved=static"));
+        let (s, _) = add("1", 0);
+        assert!(s.contains("更新 Ubuntu") && s.contains("仅预览") && s.contains("resolved=static"));
+    }
+
+    // No IRK for Y. Only an exact LTK + EDIV + Rand + size match qualifies.
+    let public = bond.replace("static", "public").replace(OTHER, KEY);
+    write_info(&adapter, Y, &public.replace("EDiv=4660", "EDiv=4661"));
+    assert!(add("2", 5).1.contains("换钥"));
+    write_info(&adapter, Y, &public);
+    assert!(add("2", 0).0.contains("resolved=public"));
+    write_info(&adapter, Z, &matched);
+    assert!(add("3", 5).1.contains("缺 Address 和 AddressType"));
+
+    // Explicit identity is still possible, but cannot override a conflict.
+    let cfg = t.path().join("policy.toml");
+    fs::write(&cfg, "[[device]]\nadapter='102030405060'\npeer='ff1122334403'\nwindows_le_subkey='ff1122334403'\nidentity_type='static'\nevidence='TEST-EVIDENCE-private'\n").unwrap();
+    let config_add = [
+        "add",
+        hive,
+        "3",
+        "--dry-run",
+        "--bluez-dir",
+        store,
+        "--config",
+        cfg.to_str().unwrap(),
+    ];
+    assert!(preview(&config_add, 0).0.contains("来源=--config"));
+    write_info(&adapter, Z, &matched.replace("static", "public"));
+    assert!(preview(&config_add, 5).1.contains("冲突"));
+    // Even an exact LTK cannot override contradictory peer identity evidence.
+    write_info(
+        &adapter,
+        X,
+        &matched.replace(OTHER, KEY).replace(REVERSED, OTHER),
+    );
+    assert!(inspect().contains("peer IRK 冲突"));
+    assert!(add("1", 5).1.contains("peer IRK 冲突"));
+    write_info(&adapter, X, &matched.replace("static", "random"));
+    assert!(add("1", 5).1.contains("AddressType 无效"));
+
+    // A bad store is not evidence. Windows inspection still works.
+    let missing = t.path().join("missing");
+    let unavailable = preview(
+        &[
+            "inspect",
+            "--hive",
+            hive,
+            "--bluez-dir",
+            missing.to_str().unwrap(),
+        ],
+        0,
+    )
+    .0;
+    assert!(unavailable.contains("AddressType=missing") && unavailable.contains("无法打开 BlueZ"));
 }

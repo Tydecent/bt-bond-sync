@@ -56,6 +56,30 @@ fn valid_key(key: &str) -> bool {
         })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Comparison {
+    Missing,
+    Different,
+    Same,
+}
+impl Comparison {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "无法对照",
+            Self::Different => "不一致",
+            Self::Same => "一致",
+        }
+    }
+}
+
+// Only comparisons leave the parser. A General section can also exist for
+// devices with no stored LE bond.
+pub struct LeEvidence {
+    pub kind: Option<Identity>,
+    pub ltk: Comparison,
+    pub irk: Comparison,
+}
+
 pub struct Ini {
     lines: Zeroizing<Vec<String>>,
     eol: &'static str,
@@ -221,13 +245,49 @@ impl Ini {
         }
         Ok(Zeroizing::new(std::mem::take(&mut *out).into_bytes()))
     }
-    pub fn identity(&self) -> Result<Option<Identity>> {
+    fn identity(&self) -> Result<Option<Identity>> {
         match self.get("General", "AddressType") {
             Some("static") => Ok(Some(Identity::Static)),
             Some("public") => Ok(Some(Identity::Public)),
             None => Ok(None),
-            _ => Err(BAD),
+            _ => Err(Reject(
+                "BlueZ General.AddressType 无效，需 public 或 static",
+            )),
         }
+    }
+
+    pub fn le_evidence(&self, data: &LeData, policy: &Policy) -> Result<LeEvidence> {
+        let kind = self.identity()?;
+        let (central, peripheral) = self.old_ltks()?;
+        let old = match policy.le_role {
+            Some(Role::Peripheral) => peripheral,
+            _ => central,
+        };
+        let ltk = match old {
+            None => Comparison::Missing,
+            Some(k) if !k.key.usable_evidence() => return Err(Reject("BlueZ LTK 无效")),
+            Some(k) if k.matches(data) => Comparison::Same,
+            Some(_) => Comparison::Different,
+        };
+        if ltk != Comparison::Missing
+            && self
+                .get("General", "SupportedTechnologies")
+                .is_some_and(|s| !s.split(';').any(|t| t == "LE"))
+        {
+            return Err(Reject("BlueZ 配对与 SupportedTechnologies 冲突"));
+        }
+        let existing = self.has(IRK).then(|| self.key(IRK)).transpose()?;
+        let irk = match (data.irk.as_ref(), existing) {
+            (Some(raw), Some(old))
+                if raw.usable_evidence() && raw.matching_order(&old).is_some() =>
+            {
+                resolve_irk_order(raw, Some(&old), policy.irk_order)?;
+                Comparison::Same
+            }
+            (Some(_), Some(_)) => Comparison::Different,
+            _ => Comparison::Missing,
+        };
+        Ok(LeEvidence { kind, ltk, irk })
     }
 
     // Only used for the explicitly confirmed, single-device desktop command.
@@ -422,14 +482,17 @@ impl Ini {
         }
         Ok(())
     }
-    pub fn le(&mut self, d: &LeData, alias: bool, p: &Policy, version: &str) -> Result<()> {
+    fn old_ltks(&self) -> Result<(Option<StoredLe>, Option<StoredLe>)> {
         let central = self.old_ltk(CENTRAL)?;
         let peripheral = self.old_ltk(PERIPHERAL)?;
         let slave = self.old_ltk(SLAVE)?;
         if peripheral.is_some() && slave.is_some() && peripheral != slave {
             return Err(Reject("两个 peripheral 别名冲突"));
         }
-        let peripheral = peripheral.or(slave);
+        Ok((central, peripheral.or(slave)))
+    }
+    pub fn le(&mut self, d: &LeData, alias: bool, p: &Policy, version: &str) -> Result<()> {
+        let (central, peripheral) = self.old_ltks()?;
         let old = if p.le_role == Some(Role::Peripheral) {
             peripheral.as_ref()
         } else {
@@ -503,13 +566,16 @@ struct StoredLe {
     ediv: u16,
     rand: u64,
 }
+impl StoredLe {
+    fn matches(&self, d: &LeData) -> bool {
+        self.key == d.ltk && self.ediv == d.ediv && self.rand == d.rand && self.size == d.enc_size
+    }
+}
 fn authentication(d: &LeData, old: Option<&StoredLe>, evidence: Option<u8>) -> Result<u8> {
     let sc = d.auth.is_some_and(|v| v >= 2)
         || (d.auth_req.unwrap_or_default() & 8 != 0 && d.ediv == 0 && d.rand == 0);
     let known = d.auth.map(|v| v | if sc { 2 } else { 0 });
-    let retained = old
-        .filter(|k| k.key == d.ltk && k.ediv == d.ediv && k.rand == d.rand && k.size == d.enc_size)
-        .map(|k| k.auth);
+    let retained = old.filter(|k| k.matches(d)).map(|k| k.auth);
     let auth = known
         .or(evidence)
         .or(retained)
@@ -579,6 +645,28 @@ mod tests {
             .unwrap();
         child.stdin.take().unwrap().write_all(&bytes).unwrap();
         assert!(child.wait().unwrap().success());
+    }
+    #[test]
+    fn evidence_requires_real_peer_keys_and_the_selected_role() {
+        let mut d = le();
+        let mut p = Policy::default();
+        for byte in [0, 0xff, 7] {
+            // A palindromic IRK has unambiguous byte order even without a
+            // match. That is not evidence that the peer is the same.
+            d.irk = Some(Key16([byte; 16]));
+            let other = if byte == 7 { 8 } else { byte };
+            let text = format!(
+                "{}[IdentityResolvingKey]\nKey={}\n",
+                group(SLAVE),
+                encode_key(&Key16([other; 16])).0.as_str()
+            );
+            let ini = Ini::parse(text.as_bytes()).unwrap();
+            let evidence = ini.le_evidence(&d, &p).unwrap();
+            assert!(evidence.ltk == Comparison::Missing && evidence.irk == Comparison::Different);
+        }
+        p.le_role = Some(Role::Peripheral);
+        let ini = Ini::parse(group(SLAVE).as_bytes()).unwrap();
+        assert!(ini.le_evidence(&d, &p).unwrap().ltk == Comparison::Same);
     }
     #[test]
     fn authentication_requires_proof_and_rejects_downgrades() {

@@ -62,6 +62,9 @@ enum Action {
         source: SourceArgs,
         #[arg(long, requires = "partition")]
         mount: bool,
+        /// 身份字段不全时只读核对本地配对，默认为 /var/lib/bluetooth
+        #[arg(long, value_name = "DIR")]
+        bluez_dir: Option<PathBuf>,
     },
     /// 只读预览
     Plan(Preview),
@@ -316,7 +319,18 @@ pub fn run() -> Result<()> {
             &policies,
         ),
         Action::Discover => source::discover(),
-        Action::Inspect { source, mount } => plan::inspect(&source.load(&cfg, mount)?, &policies),
+        Action::Inspect {
+            source,
+            mount,
+            bluez_dir,
+        } => plan::inspect(
+            &source.load(&cfg, mount)?,
+            &policies,
+            bluez_dir
+                .as_deref()
+                .or(cfg.bluez_dir.as_deref())
+                .unwrap_or(std::path::Path::new("/var/lib/bluetooth")),
+        ),
         Action::Plan(p) => preview(p, &cfg, &policies, false, false),
         Action::Apply {
             preview: p,

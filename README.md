@@ -40,14 +40,38 @@ sudo ./target/release/bt-bond-sync add nvme0n1p3 1
 
 ### 简易添加的适用范围
 
-`add` 会为系统中已有的同一适配器新增或更新设备，保留原有名称和别名，缺名称时补入 Windows 的显示名。只用地址匹配。没有自动信任、解除阻止或重新配对。添加后通过 BlueZ 的 D-Bus 接口核对适配器地址、配对和连接状态。蓝牙设置的最终显示与硬件连接需要实机验证。
+`add` 会为系统中已有的同一适配器新增或更新设备，保留原有名称和别名，缺名称时补入 Windows 的显示名。名称仅供显示。没有自动信任、解除阻止或重新配对。添加后通过 BlueZ 的 D-Bus 接口核对适配器地址、配对和连接状态。蓝牙设置的最终显示与硬件连接需要实机验证。
 
-Windows 有时只保存部分配对信息。`add` 会提示需要确认的兼容设置。**与实际配对方式不符时请回车取消**。例如，经典蓝牙配对时输入过 PIN 或核对过数字，就不要接受免 PIN 的兼容设置。可以在 Ubuntu 先正常配对一次，再到 Windows 配对并完整关机，重试以上步骤。
+Windows 有时只保存部分配对信息。`add` 会提示需要确认的兼容设置。**与实际配对方式不符时请回车取消**。例如，经典蓝牙配对时输入过 PIN 或核对过数字，就不要接受免 PIN 的兼容设置。
 
 - 经典蓝牙有现存配对时，确认后沿用原类型及 PIN 长度。新记录缺少对应信息时，提供未认证、无 PIN 的兼容选项（Type 4、PINLength 0）。
 - 新低功耗记录按电脑主动连接外设处理。缺认证结果时只提供未认证的加密模式，不将 MITM 请求解释为认证成功。仅 Windows 有签名键时不创建签名段。有旧 IRK 时要求证据匹配，没有可对照记录时提供逆序兼容选项。此布局并非所有设备通用，可能无法重连。
 - 兼容设置是需用户确认的导入策略，不能证明 Windows 原配对的安全属性。已有安全级别不得降低。身份、签名或配对冲突仍会拒绝。需要完全按已验证元数据导入时请使用下文的严格模式，或用 `--config` 显式提供逐设备证据。
 - 也可使用 `/dev/nvme0n1p3`、已有的只读挂载点或带路径的 SYSTEM 副本代替简写分区名。副本须由自己合法取得。`devices` 和 `add` 的来源均取自位置参数，真正的添加只写入系统 BlueZ 目录。
+
+### BLE 身份字段缺失时
+
+在 Ubuntu 直接核对离线 SYSTEM 和本机已有配对。保留两边现有记录，先不要重新配对。以下分区和编号是示例。
+
+```bash
+sudo ./target/release/bt-bond-sync inspect --partition /dev/nvme0n1p3 --mount
+sudo ./target/release/bt-bond-sync add nvme0n1p3 4 --dry-run
+```
+
+`identity` 表示 Windows 的类型。`Keys[子键]` 行分别列出 `Address` 和 `AddressType`，缺失显示 `missing`。无效值会拒绝，不能当作缺失补齐。`Address` 优先于子键，子键可能是轮换地址。缺 `Address` 时列表的地址仅供定位。关机状态警告与身份判断独立。
+
+| Windows 配对记录 | 自动核验条件 |
+|---|---|
+| 两个字段齐全 | 使用有效的 `Address` 和 `AddressType`。随机地址只允许合法的 static 身份 |
+| 只缺 `AddressType` | 按 `Address` 查找同适配器的 BlueZ 配对，通过下述核验后采用其类型 |
+| 只缺 `Address` | 按子键查找同适配器的 BlueZ 配对，须与 Windows 类型一致并通过下述核验 |
+| 两项都缺 | 不从子键自动推断。仅在 Ubuntu 配对无法补齐。可用 [逐设备配置](#显式配置与证据) 提供已核实的映射和类型 |
+
+自动补字段要求目标 `info` 有明确的 `[General] AddressType=public` 或 `static`、对应角色的有效 LTK 段，并且两边的设备 IRK 能按原序或逆序匹配，或 LTK、EDiv、Rand、EncSize 全部一致。两边同时存在的设备 IRK 冲突时拒绝。扫描缓存、同名设备、地址前缀和单独的 `[General]` 段都不能证明配对。重新配对可能更换密钥，尤其在 Windows 没有设备 IRK 时，先在 Ubuntu 配对不能保证解决。核验成功显示 `resolved` 和来源，认证、签名和角色等仍由导入计划单独检查。
+
+`Devices[地址]` 只报告同一 ControlSet 中按身份地址或子键命中的候选字段。类型和长度来自注册表声明，`same` / `different` 仅表示数值地址是否与该 Devices 子键相同。`LEAddressType` 有[实机观察记录](https://learn.microsoft.com/en-gb/answers/questions/528900/doubts-related-to-registry-key-hkey-local-machines)，但没有核实其编码及与特定适配器配对的一一对应关系。微软文档中的 [AEP 地址类型](https://learn.microsoft.com/en-us/windows/win32/properties/props-system-devices-aep-bluetooth-le-addresstype) 是 Byte 属性，不能直接套用到这里。这些候选字段不参与决策。地址比较及配对依据见 [Bluetooth Core 链路层 §1.3](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/low-energy-controller/link-layer-specification.html)、[安全管理器 §3.6.4–5](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/security-manager-specification.html) 和 [BlueZ 5.85 加载 LTK 的实现](https://github.com/bluez/bluez/blob/5.85/src/adapter.c#L4236-L4254)。
+
+反馈时仅提供 ControlSet、目标设备的清单行及其下的 Keys、Devices、BlueZ 核验结果和预览提示。可用相同的代号替换相同的地址，保留不同地址之间的区别。不要提供 SYSTEM、info、配置说明或任何密钥。
 
 ## 安装与权限
 
@@ -109,7 +133,7 @@ bluetoothctl info "$peer"
 | 操作 | 行为 |
 |---|---|
 | `discover` | 列出块设备和实际挂载，不挂载分区 |
-| `inspect` | 仅显示 Windows 脱敏清单，包含传输、子键地址和冲突 |
+| `inspect` | 显示 Windows 脱敏清单。BLE 身份字段不全时只读核对目标 BlueZ 记录，可用 `--bluez-dir DIR` 指定目录。无法读取时仍列出 Windows 记录 |
 | `plan`、`apply`、`apply --dry-run` | 等价的只读预览。必须给出可重复的 `--device MAC` 或 `--all` |
 | `apply --commit` | 重新读取并检查整批，任一拒绝都会阻止提交。无变化时不备份、不停服务 |
 | `rollback TXN_ID`、`recover TXN_ID` | 默认只读预览。显式加 `--commit` 才执行 |
@@ -156,7 +180,7 @@ evidence = "合成示例，使用生成脚本确定身份、角色、认证和 I
 每个 `adapter`、`peer` 组合只能出现一次。手工补充身份或安全元数据时需用非空 `evidence` 说明依据，程序不会打印说明。程序只能检查证据是否存在及是否与已知信息冲突，无法证明说明真实。
 
 - **Classic** 按原序写 LinkKey。换钥需确认复用原元数据，或同时提供核实的 `classic_type` 和 `pin_length`。新段要求后者。拒绝调试类型 3 和与已有记录不一致的元数据。
-- **身份** 优先使用 Windows Address。缺失时需已有相同身份和类型，或逐设备提供 `windows_le_subkey` 和 `identity_type`。随机地址只接受合法 static 身份。相同身份的冲突 LTK 会拒绝导入，IRK-only 影子不能补全其他记录。
+- **身份** 见 [BLE 身份字段缺失时](#ble-身份字段缺失时)。手工补充须针对同一 `adapter`、`peer` 提供 `windows_le_subkey` 和 `identity_type`，不能覆盖已知冲突。相同身份的冲突 LTK 会拒绝导入，IRK-only 影子不能补全其他记录。
 - **BLE** LTK 按原序。legacy 角色证据不足时需要 `le_role`，只存在 peripheral 记录时须明确 `peripheral`。SC 使用 central。缺认证时仅可沿用参数与 LTK 均相同的旧类型，或提供经核实的 `le_auth`。0/1 表示 legacy 未认证/认证，2/3 表示 SC 未认证/认证。MITM 请求和零 EDIV、ERand 均不能单独证明安全类型。拒绝降级。
 - **IRK** 仅用 peer IRK。原序和逐字节逆序与旧 IRK 对比，无法唯一确认且候选不相同时需独立的 `irk_order = "direct"` 或 `"reverse"`。无 Windows IRK 时保留已有 IRK 并警告，需要解析别名却不能确认 IRK 时拒绝。
 - **签名** 同一 CSRK 保留原计数与认证字段。冲突或换 LTK 时无法确认已有签名键会拒绝。Windows 独有 CSRK 时仅在明确接受 `allow_encryption_only = true` 后导入加密记录，不生成签名段。依赖签名的功能可能不可用。

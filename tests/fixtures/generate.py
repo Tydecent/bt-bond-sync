@@ -3,6 +3,7 @@
 SPDX-License-Identifier: MIT
 All addresses, keys and metadata below are artificial test vectors.
 """
+from argparse import ArgumentParser
 from pathlib import Path
 from struct import pack, pack_into, unpack_from
 
@@ -60,6 +61,27 @@ tree['ControlSet002']['Services']['BTHPORT']['Parameters']['Devices'] = {
     'e234567890ab': [value('Name', b'bad\n[LinkKey]\0')],
     'aabbccddeeff': [value('Name', b'Unpaired scan result\0')],
 }
+
+parser = ArgumentParser()
+parser.add_argument('--identity-fixture', type=Path, metavar='FILE',
+                    help='write the incomplete BLE identity test hive instead')
+output = parser.parse_args().identity_fixture
+if output is not None:
+    # Same high bits, different evidence. The first device has an RPA alias.
+    X, Y, Z = 'ff1122334401', 'ff1122334402', 'ff1122334403'
+    alias = '400000000004'
+    tree['ControlSet002'] = control({A: {
+        alias: [v for v in le(X) if v[0] != 'AddressType'],
+        Y: [v for v in le(Y) if v[0] not in ('AddressType', 'IRK')],
+        Z: le(Z)[2:],
+    }})
+    tree['ControlSet002']['Services']['BTHPORT']['Parameters']['Devices'] = {
+        X: [value('Name', b'Test Keyboard\0'), value('leAddressTYPE', 1, 4),
+            value('Address', int(X, 16), 11)],
+        alias: [value('AddressType', K)],
+        Y: [value('Name', b'Test Keyboard\0'), value('LEAddressType', 0, 4)],
+        Z: [value('LEAddressType', 1, 4)],
+    }
 
 # Relative cell offsets start at the HBIN header. A negative size means allocated.
 buf = bytearray(32)
@@ -127,4 +149,4 @@ checksum = 0
 for pos in range(0, 508, 4):
     checksum ^= unpack_from('<I', base, pos)[0]
 pack_into('<I', base, 508, {0: 1, 0xffffffff: 0xfffffffe}.get(checksum, checksum))
-Path(__file__).with_name('SYSTEM').write_bytes(base + buf)
+(output or Path(__file__).with_name('SYSTEM')).write_bytes(base + buf)
