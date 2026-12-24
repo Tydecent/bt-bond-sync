@@ -119,6 +119,9 @@ impl Candidates<'_> {
             .iter()
             .any(|le| le.address.is_none() || le.kind.is_none())
     }
+    fn pnp_verified(&self) -> bool {
+        self.le.iter().any(|le| le.pnp_verified)
+    }
     fn windows_details(&self, inv: &BondInventory) -> Vec<String> {
         let hint = |mac| {
             let fields = inv.device_hints.get(&mac).map_or("无记录", String::as_str);
@@ -146,6 +149,9 @@ impl Candidates<'_> {
                 line.push_str("（Devices 仅供诊断）");
                 if le.address.is_none() {
                     line.push_str(" 子键仅供定位");
+                }
+                if le.pnp_verified {
+                    line.push_str("  PnP身份已核验");
                 }
                 line
             })
@@ -198,6 +204,9 @@ impl Candidates<'_> {
                 .any(|k| k != kind)
             {
                 return Err(Reject("身份类型证据冲突"));
+            }
+            if le.pnp_verified {
+                source = Some("Windows PnP");
             }
             kind.check(pair.1)?;
             identity = Some(kind);
@@ -284,6 +293,7 @@ pub fn inspect(inv: &BondInventory, policies: &ImportPolicy, bluez_dir: &Path) -
         let status = match valid {
             Err(e) => e.to_string(),
             Ok(_) if c.incomplete() => "Windows 身份字段不完整".into(),
+            Ok(_) if c.pnp_verified() => "已读取（Windows PnP 核验身份）".into(),
             Ok(_) => "已读取".into(),
         };
         report(format!(
@@ -351,7 +361,7 @@ pub fn choices(inv: &BondInventory, policies: &ImportPolicy) -> Result<Vec<Choic
                     _ => "双模蓝牙",
                 },
                 problem: c.validate().err(),
-                identity_details: if c.incomplete() {
+                identity_details: if c.incomplete() || c.pnp_verified() {
                     c.windows_details(inv)
                 } else {
                     vec![]

@@ -384,6 +384,8 @@ fn offline_ble_identity_through_inspect_and_add() {
     assert!(s.contains("LEAddressType:REG_DWORD/4=1"));
     assert!(s.contains("Devices[400000000004]=AddressType:REG_BINARY/16"));
     assert!(s.contains("Address=missing AddressType=missing"));
+    assert!(s.contains("已读取（Windows PnP 核验身份）"));
+    assert!(s.contains("Address=FF:11:22:33:44:04 AddressType=static"));
     assert!(!s.contains("resolved="));
     let (s, e) = add("1", 5);
     assert!(s.contains("info=无") && e.contains("缺 AddressType") && e.contains("--config"));
@@ -417,6 +419,15 @@ fn offline_ble_identity_through_inspect_and_add() {
     assert!(add("2", 0).0.contains("resolved=public"));
     write_info(&adapter, Z, &matched);
     assert!(add("3", 5).1.contains("缺 Address 和 AddressType"));
+    // Windows PnP properties bind the same adapter/address/type; conflicting
+    // or non-static random evidence still cannot complete identity metadata.
+    let (s, _) = add("4", 0);
+    assert!(
+        s.contains("PnP身份已核验")
+            && s.contains("已核验 resolved=static 来源=Windows PnP")
+            && s.contains("在 Ubuntu 中新增配对")
+    );
+    assert!(add("5", 5).1.contains("缺 Address 和 AddressType"));
 
     // Explicit identity is still possible, but cannot override a conflict.
     let cfg = t.path().join("policy.toml");

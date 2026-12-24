@@ -205,6 +205,7 @@ fn read_le(inv: &mut BondInventory, adapter: Mac, subkey: Mac, node: &Node) -> R
             subkey,
             address,
             kind,
+            pnp_verified: false,
             data: le_data(&vals)?,
         })
     })();
@@ -268,6 +269,186 @@ fn friendly_name(v: &RegistryValue) -> Option<String> {
     }
 }
 
+// Windows records a LE device's address type as a device property under
+// ControlSetNNN\Enum\BTHLE\Dev_<address> (and BTHLEDevice instances). The
+// property GUID and propID are documented by Microsoft:
+// PKEY_Devices_Aep_Bluetooth_Le_AddressType, byte 0=Public, 1=Random.
+// Combine it with the BTHLE UniqueID to bind adapter and address, and only
+// accept Random when the address itself is a valid Static Random address.
+const PKEY_LE_ADDRESS_TYPE: &str = "{995ef0b0-7eb3-4a8b-b9ce-068bb3f4af69}";
+
+fn le_unique_id(value: &RegistryValue) -> Option<(Mac, Mac)> {
+    let len = value.detail.data_size_raw() & 0x7fff_ffff;
+    if len == 0 || len > 64 {
+        return None;
+    }
+    let CellValue::String(s) = content(value, 1, len).ok()? else {
+        return None;
+    };
+    let s = s.trim_end_matches('\0');
+    if s.len() > 64 || !s.is_ascii() || !s.get(..4)?.eq_ignore_ascii_case("dev_") {
+        return None;
+    }
+    let (adapter, mac) = s[4..].split_once('_')?;
+    if mac.contains('_') {
+        return None;
+    }
+    Some((parse_mac(adapter).ok()?, parse_mac(mac).ok()?))
+}
+
+fn pnp_address_kind(mac: Mac, value: &RegistryValue) -> Option<Identity> {
+    let len = value.detail.data_size_raw() & 0x7fff_ffff;
+    if len != 1 || value.logs.has_logs() || value.detail.size() >= 0 {
+        return None;
+    }
+    let (content, logs) = value.get_content();
+    if logs.is_some() {
+        return None;
+    }
+    let CellValue::Binary(bytes) = content else {
+        return None;
+    };
+    match bytes.as_slice() {
+        [0] => Some(Identity::Public),
+        [1] if Identity::Static.check(mac).is_ok() => Some(Identity::Static),
+        _ => None,
+    }
+}
+
+type PnpMap = BTreeMap<(Mac, Mac), Option<Identity>>;
+
+fn record_pnp(map: &mut PnpMap, adapter: Mac, mac: Mac, kind: Option<Identity>) {
+    use std::collections::btree_map::Entry;
+    match map.entry((adapter, mac)) {
+        Entry::Vacant(v) => {
+            v.insert(kind);
+        }
+        Entry::Occupied(mut o) => {
+            if *o.get() != kind {
+                o.insert(None);
+            }
+        }
+    }
+}
+
+fn read_pnp_instance(parser: &mut Parser, mut instance: Node, key_mac: Mac, map: &mut PnpMap) {
+    let Ok(mut subkeys) = children(parser, &mut instance) else {
+        return;
+    };
+    let Some(params) = subkeys.remove("device parameters") else {
+        return;
+    };
+    let Ok(param_values) = values(&params) else {
+        return;
+    };
+    let Some((adapter, mac)) = param_values
+        .get("bluetooth_uniqueid")
+        .and_then(le_unique_id)
+    else {
+        return;
+    };
+    if mac != key_mac {
+        return;
+    }
+    let Some(mut props) = subkeys.remove("properties") else {
+        return;
+    };
+    let Ok(mut property_map) = children(parser, &mut props) else {
+        return;
+    };
+    let Some(mut guid) = property_map.remove(PKEY_LE_ADDRESS_TYPE) else {
+        return;
+    };
+    let Ok(mut ids) = children(parser, &mut guid) else {
+        return;
+    };
+    let Some(prop) = ids.remove("0004") else {
+        return;
+    };
+    let Ok(prop_values) = values(&prop) else {
+        return;
+    };
+    let Some(raw) = prop_values.get("") else {
+        return;
+    };
+    record_pnp(map, adapter, mac, pnp_address_kind(mac, raw));
+}
+
+fn read_pnp_device(parser: &mut Parser, mut node: Node, top: &str, map: &mut PnpMap) {
+    let Ok(devices) = children(parser, &mut node) else {
+        return;
+    };
+    for (name, mut device) in devices {
+        let mac = if top == "bthle" {
+            let Some(rest) = name.strip_prefix("dev_") else {
+                continue;
+            };
+            if rest.len() != 12 {
+                continue;
+            }
+            match parse_mac(rest) {
+                Ok(mac) => mac,
+                Err(_) => continue,
+            }
+        } else {
+            let Some((_, tail)) = name.rsplit_once('_') else {
+                continue;
+            };
+            if tail.len() != 12 {
+                continue;
+            }
+            match parse_mac(tail) {
+                Ok(mac) => mac,
+                Err(_) => continue,
+            }
+        };
+        let Ok(instances) = children(parser, &mut device) else {
+            continue;
+        };
+        for (_, instance) in instances {
+            read_pnp_instance(parser, instance, mac, map);
+        }
+    }
+}
+
+fn read_pnp_identities(parser: &mut Parser, mut enum_node: Node) -> PnpMap {
+    let mut map = PnpMap::new();
+    let Ok(mut tops) = children(parser, &mut enum_node) else {
+        return map;
+    };
+    for top in ["bthle", "bthledevice"] {
+        if let Some(node) = tops.remove(top) {
+            read_pnp_device(parser, node, top, &mut map);
+        }
+    }
+    map
+}
+
+fn apply_pnp_identities(inv: &mut BondInventory, pnp: &PnpMap) {
+    for bond in &mut inv.records {
+        let Some(le) = bond.le.as_mut() else {
+            continue;
+        };
+        if le.address.is_some() && le.kind.is_some() {
+            continue;
+        }
+        let candidate = le.address.unwrap_or(le.subkey);
+        let Some(Some(kind)) = pnp.get(&(bond.adapter, candidate)) else {
+            continue;
+        };
+        if le.kind.is_some_and(|known| known != *kind) {
+            continue;
+        }
+        if le.address.is_none() {
+            le.address = Some(le.subkey);
+        }
+        if le.kind.is_none() {
+            le.kind = Some(*kind);
+        }
+        le.pnp_verified = true;
+    }
+}
+
 fn parse_tree(parser: &mut Parser, control_set: Option<u16>) -> Result<BondInventory> {
     let mut root = parser.get_root_key().map_err(|_| Hive)?.ok_or(Hive)?;
     let mut top = children(parser, &mut root)?;
@@ -282,10 +463,18 @@ fn parse_tree(parser: &mut Parser, control_set: Option<u16>) -> Result<BondInven
     if !(1..=999).contains(&set) {
         return Err(current);
     }
-    let mut node = top
+    let mut set_node = top
         .remove(&format!("controlset{set:03}"))
         .ok_or(Source("所选 ControlSet 不存在"))?;
-    for name in ["services", "bthport", "parameters"] {
+    let mut set_children = children(parser, &mut set_node)?;
+    let pnp = match set_children.remove("enum") {
+        Some(enum_node) => read_pnp_identities(parser, enum_node),
+        None => PnpMap::new(),
+    };
+    let mut node = set_children
+        .remove("services")
+        .ok_or(Source("所选 ControlSet 无 BTHPORT 配对树"))?;
+    for name in ["bthport", "parameters"] {
         node = children(parser, &mut node)?
             .remove(name)
             .ok_or(Source("所选 ControlSet 无 BTHPORT 配对树"))?
@@ -356,6 +545,7 @@ fn parse_tree(parser: &mut Parser, control_set: Option<u16>) -> Result<BondInven
             read_le(&mut inv, adapter, subkey, &child)?
         }
     }
+    apply_pnp_identities(&mut inv, &pnp);
     if parser.get_parse_logs().has_logs() {
         return Err(Hive);
     }

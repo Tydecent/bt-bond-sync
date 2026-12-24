@@ -69,11 +69,14 @@ output = parser.parse_args().identity_fixture
 if output is not None:
     # Same high bits, different evidence. The first device has an RPA alias.
     X, Y, Z = 'ff1122334401', 'ff1122334402', 'ff1122334403'
+    W, V = 'ff1122334404', 'ff1122334405'
     alias = '400000000004'
     tree['ControlSet002'] = control({A: {
         alias: [v for v in le(X) if v[0] != 'AddressType'],
         Y: [v for v in le(Y) if v[0] not in ('AddressType', 'IRK')],
         Z: le(Z)[2:],
+        W: le(W)[2:],
+        V: le(V)[2:],
     }})
     tree['ControlSet002']['Services']['BTHPORT']['Parameters']['Devices'] = {
         X: [value('Name', b'Test Keyboard\0'), value('leAddressTYPE', 1, 4),
@@ -81,6 +84,41 @@ if output is not None:
         alias: [value('AddressType', K)],
         Y: [value('Name', b'Test Keyboard\0'), value('LEAddressType', 0, 4)],
         Z: [value('LEAddressType', 1, 4)],
+        W: [value('Name', b'PnP Keyboard\0'), value('LEAddressType', 1, 4)],
+        V: [value('Name', b'Conflict Keyboard\0'), value('LEAddressType', 1, 4)],
+    }
+
+    def pnp_instance(adapter, mac, address_type):
+        unique_id = f'Dev_{adapter}_{mac}'.encode('utf-16le') + b'\0\0'
+        return {
+            'Device Parameters': {
+                '': [value('Bluetooth_UniqueID', unique_id, 1)],
+            },
+            'Properties': {
+                '{995ef0b0-7eb3-4a8b-b9ce-068bb3f4af69}': {
+                    '0004': {
+                        '': [value('', bytes([address_type]), 0xFFFF0003)],
+                    },
+                },
+            },
+        }
+
+    def bthle_device(adapter, mac, address_type):
+        return {
+            f'7&1a8a2b16&0&{mac}': pnp_instance(adapter, mac, address_type),
+        }
+
+    tree['ControlSet002']['Enum'] = {
+        'BTHLE': {
+            f'Dev_{W}': bthle_device(A, W, 1),
+            # Conflicting BTHLE and BTHLEDevice address types are unusable.
+            f'Dev_{V}': bthle_device(A, V, 1),
+        },
+        'BTHLEDevice': {
+            f'{{00001812-0000-1000-8000-00805f9b34fb}}_Dev_VID&0000_PID&0000_REV&0000_{V}': {
+                f'8&1&0&1': pnp_instance(A, V, 0),
+            },
+        },
     }
 
 # Relative cell offsets start at the HBIN header. A negative size means allocated.

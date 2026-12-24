@@ -65,11 +65,19 @@ sudo ./target/release/bt-bond-sync add nvme0n1p3 4 --dry-run
 | 两个字段齐全 | 使用有效的 `Address` 和 `AddressType`。随机地址只允许合法的 static 身份 |
 | 只缺 `AddressType` | 按 `Address` 查找同适配器的 BlueZ 配对，通过下述核验后采用其类型 |
 | 只缺 `Address` | 按子键查找同适配器的 BlueZ 配对，须与 Windows 类型一致并通过下述核验 |
-| 两项都缺 | 不从子键自动推断。仅在 Ubuntu 配对无法补齐。可用 [逐设备配置](#显式配置与证据) 提供已核实的映射和类型 |
+| 两项都缺 | 先尝试下文 Windows PnP 身份证据；没有有效证据时不能用 Ubuntu 配对补齐，可用 [逐设备配置](#显式配置与证据) 提供已核实的映射和类型 |
+
+Windows PnP 身份证据来自同一 ControlSet 的 `Enum\BTHLE\Dev_<地址>` 与 `Enum\BTHLEDevice\..._<地址>` 设备实例。自动补全要求同时通过以下检查：
+
+- 实例的 `Device Parameters\Bluetooth_UniqueID` 必须精确为 `Dev_<适配器>_<身份地址>`，把设备实例绑定到当前适配器和候选地址。候选地址取 `Keys` 的 `Address`；缺少 `Address` 时取合法子键。
+- `Properties\{995ef0b0-7eb3-4a8b-b9ce-068bb3f4af69}\0004` 必须是单字节 `0`（Public）或 `1`（Random），对应微软文档的 [PKEY_Devices_Aep_Bluetooth_Le_AddressType](https://learn.microsoft.com/en-us/windows/win32/properties/props-system-devices-aep-bluetooth-le-addresstype)。
+- 值为 Random 时，只有候选地址本身是合法 static random（首字节高两位为 `11`，且其余位不全 0 或全 1）才映射为 BlueZ `static`。RPA、未知字节、适配器或地址不匹配，以及同一设备的多个 PnP 实例或枚举来源互相冲突时，一律不补全。
+
+补全成功后，清单显示 `已读取（Windows PnP 核验身份）` 与 `PnP身份已核验`，导入计划显示 `身份已核验 resolved=... 来源=Windows PnP`。该路径不使用 `Devices` 的 `LEAddressType` 候选值；缺少所需 PnP 属性或证据不成立时仍保留拒绝，可用 `--config` 显式提供独立证据。
 
 自动补字段要求目标 `info` 有明确的 `[General] AddressType=public` 或 `static`、对应角色的有效 LTK 段，并且两边的设备 IRK 能按原序或逆序匹配，或 LTK、EDiv、Rand、EncSize 全部一致。两边同时存在的设备 IRK 冲突时拒绝。扫描缓存、同名设备、地址前缀和单独的 `[General]` 段都不能证明配对。重新配对可能更换密钥，尤其在 Windows 没有设备 IRK 时，先在 Ubuntu 配对不能保证解决。核验成功显示 `resolved` 和来源，认证、签名和角色等仍由导入计划单独检查。
 
-`Devices[地址]` 只报告同一 ControlSet 中按身份地址或子键命中的候选字段。类型和长度来自注册表声明，`same` / `different` 仅表示数值地址是否与该 Devices 子键相同。`LEAddressType` 有[实机观察记录](https://learn.microsoft.com/en-gb/answers/questions/528900/doubts-related-to-registry-key-hkey-local-machines)，但没有核实其编码及与特定适配器配对的一一对应关系。微软文档中的 [AEP 地址类型](https://learn.microsoft.com/en-us/windows/win32/properties/props-system-devices-aep-bluetooth-le-addresstype) 是 Byte 属性，不能直接套用到这里。这些候选字段不参与决策。地址比较及配对依据见 [Bluetooth Core 链路层 §1.3](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/low-energy-controller/link-layer-specification.html)、[安全管理器 §3.6.4–5](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/security-manager-specification.html) 和 [BlueZ 5.85 加载 LTK 的实现](https://github.com/bluez/bluez/blob/5.85/src/adapter.c#L4236-L4254)。
+`Devices[地址]` 只报告同一 ControlSet 中按身份地址或子键命中的候选字段。类型和长度来自注册表声明，`same` / `different` 仅表示数值地址是否与该 Devices 子键相同。`LEAddressType` 有[实机观察记录](https://learn.microsoft.com/en-gb/answers/questions/528900/doubts-related-to-registry-key-hkey-local-machines)，但没有核实其编码及与特定适配器配对的一一对应关系。这些候选字段不参与决策；上文 Windows PnP 核验读取的是 `Enum` 设备实例下的属性存储，不是这里的 `Devices` 值。地址比较及配对依据见 [Bluetooth Core 链路层 §1.3](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/low-energy-controller/link-layer-specification.html)、[安全管理器 §3.6.4–5](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/security-manager-specification.html) 和 [BlueZ 5.85 加载 LTK 的实现](https://github.com/bluez/bluez/blob/5.85/src/adapter.c#L4236-L4254)。
 
 反馈时仅提供 ControlSet、目标设备的清单行及其下的 Keys、Devices、BlueZ 核验结果和预览提示。可用相同的代号替换相同的地址，保留不同地址之间的区别。不要提供 SYSTEM、info、配置说明或任何密钥。
 

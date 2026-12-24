@@ -187,6 +187,7 @@ pub struct WinLeBond {
     pub subkey: Mac,
     pub address: Option<Mac>,
     pub kind: Option<Identity>,
+    pub pnp_verified: bool,
     pub data: LeData,
 }
 pub struct WinBond {
