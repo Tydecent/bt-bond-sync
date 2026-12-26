@@ -1,0 +1,46 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/pkg-info.mk
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all optimize=-lto
+DPKG_EXPORT_BUILDFLAGS = 1
+include /usr/share/dpkg/buildflags.mk
+
+# scripts/package prepends the selected Ubuntu toolchain for versioned Rust.
+export PATH := /usr/bin:/bin
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+export CARGO_TARGET_DIR = $(CURDIR)/debian/cargo-target
+export CARGO_VENDOR_DIR = $(CURDIR)/vendor
+export CARGO_NET_OFFLINE = true
+export CARGO_PROFILE_RELEASE_DEBUG = 1
+export CARGO_PROFILE_RELEASE_STRIP = none
+export CARGO_BUILD_JOBS = $(or $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS))),1)
+export RUSTFLAGS += --remap-path-prefix=$(CURDIR)=/usr/src/$(DEB_SOURCE)-$(DEB_VERSION) $(addprefix -Clink-arg=,$(LDFLAGS))
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	install -Dm644 debian/cargo-config.toml $(CARGO_HOME)/config.toml
+	rustc --version
+	cargo --version
+	/usr/share/cargo/bin/dh-cargo-vendored-sources
+
+override_dh_auto_build:
+	cargo build --release --frozen
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cargo test --frozen --all-targets
+endif
+
+override_dh_auto_install:
+	install -Dm755 $(CARGO_TARGET_DIR)/release/bt-bond-sync debian/bt-bond-sync/usr/bin/bt-bond-sync
+	pkg=$$(dpkg-query -S "$$(rustc --print target-libdir)"/libstd-*.rlib | cut -d: -f1); \
+	dpkg-query -W -f='cargo:Static-Built-Using=$${source:Package} (= $${source:Version})\n' "$$pkg" >> debian/bt-bond-sync.substvars
+
+override_dh_auto_clean:
+	rm -rf debian/cargo-home debian/cargo-target
+
+# Cargo.toml.orig is a checksummed source file, not an editor backup.
+override_dh_clean:
+	dh_clean -Xvendor/

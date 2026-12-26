@@ -1,0 +1,27 @@
+Source: bt-bond-sync
+Section: utils
+Priority: optional
+Maintainer: Tydecent <smart100430@163.com>
+Build-Depends: debhelper-compat (= 13),
+               cargo,
+               rustc,
+               dh-cargo-tools,
+               python3 <!nocheck>,
+               libglib2.0-0t64 <!nocheck>
+Standards-Version: 4.7.4
+Rules-Requires-Root: no
+Homepage: https://github.com/Tydecent/bt-bond-sync
+Vcs-Git: https://github.com/Tydecent/bt-bond-sync.git
+Vcs-Browser: https://github.com/Tydecent/bt-bond-sync
+
+Package: bt-bond-sync
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends}, bluez, systemd
+Recommends: mount, ntfs-3g
+Static-Built-Using: ${cargo:Static-Built-Using}
+Description: import Windows Bluetooth pairings into BlueZ
+ Read a Windows SYSTEM hive on a dual-boot machine and preview
+ changes to classic and low energy Bluetooth pairings. Apply selected
+ changes with backups, roll them back or recover interrupted writes.
+ .
+ The command line interface and messages are in Chinese.

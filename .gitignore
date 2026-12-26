@@ -1,1 +1,12 @@
 /target
+PROMPT.md
+VALIDATION.md
+/vendor/
+/dist/
+*.deb
+*.ddeb
+*.dsc
+*.changes
+*.buildinfo
+*.orig*.tar.*
+*.debian.tar.*

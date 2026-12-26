@@ -65,6 +65,11 @@ fn report(message: impl std::fmt::Display) {
 fn warn(message: impl std::fmt::Display) {
     let _ = writeln!(io::stderr().lock(), "{message}");
 }
+// A child inherits other test threads' flock descriptors until exec, even
+// with CLOEXEC. Allow concurrent transaction labs, but spawn between labs.
+#[cfg(test)]
+static TEST_SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| warn("内部异常，详细信息已隐藏")));
     match cli::run() {

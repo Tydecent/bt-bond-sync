@@ -1,0 +1,135 @@
+.TH BT-BOND-SYNC 1 "December 2026" "bt-bond-sync" "User Commands"
+.SH NAME
+bt-bond-sync \- preview and import Windows Bluetooth pairings into BlueZ
+.SH SYNOPSIS
+.B bt-bond-sync
+.RB [ \-v | \-vv ]
+.RB [ \-\-config " FILE]"
+.I command
+.RI [ options ]
+.SH DESCRIPTION
+Read a consistent Windows SYSTEM hive on a dual-boot computer sharing
+a Bluetooth adapter. Windows volumes are accessed read-only.
+Shut Windows down fully first. Unlock encrypted volumes separately.
+Messages and interactive prompts are in Chinese.
+.SH COMMANDS
+.TP
+.B partitions
+List Windows partition candidates and probe for an installation where possible.
+.TP
+.B discover
+Report block devices and current mounts without mounting anything.
+.TP
+.BI "devices " SOURCE
+Number the paired devices. Use a partition name, device path, read-only
+mount point or explicit path to a hive copy. An unmounted partition is
+mounted temporarily, read-only. Refresh the list after pairing changes.
+.TP
+.BI "add " "SOURCE NUMBER"
+Preview the numbered pairing, ask for confirmation before importing
+and attempt a connection. The alias is
+.BR import .
+Use
+.B \-\-dry\-run
+to preview without writing or connecting.
+.TP
+.B inspect
+Show the redacted Windows inventory and identity evidence.
+.TP
+.B plan
+Preview a strict import. Existing pairings are updated by default.
+.TP
+.B apply
+Preview the same plan or commit it explicitly. A rejected item blocks
+the entire batch.
+.TP
+.BI "rollback " ID
+Preview undoing a committed transaction. Current records must still
+match the saved post-import state. Resolve pending recovery first.
+.TP
+.BI "recover " ID
+Preview recovery of an interrupted transaction or pending service work.
+Restoring service after a completed commit leaves that commit intact.
+Use the reported 32-character lowercase hexadecimal transaction ID.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show help for the program or a command.
+.TP
+.BR \-V ", " \-\-version
+Print the program version.
+.TP
+.BR \-v ", " \-\-verbose
+Report the daemon version and configuration count. May be given twice.
+.TP
+.BI "\-\-config " FILE
+Read TOML source settings and device evidence.
+.TP
+.BI "\-\-windows\-root " DIR " | \-\-partition " DEV " | \-\-hive " FILE
+Select one read-only mount point, partition or hive snapshot for
+inspect, plan or apply. Without a configured source, automatic selection
+requires an unambiguous mounted Windows installation.
+.TP
+.BI "\-\-control\-set " N
+Select ControlSet 1 through 999 instead of the current one.
+.TP
+.B \-\-mount
+Allow temporary read-only mounting with
+.B \-\-partition
+for inspect or for apply with
+.BR \-\-commit .
+.TP
+.BI "\-\-bluez\-dir " DIR
+Override the BlueZ store for inspect, plan, apply or a dry run of add.
+.TP
+.BI "\-\-adapter " MAC
+Restrict plan or apply to an adapter.
+.TP
+.BI "\-\-device " MAC " | \-\-all"
+Select peers for plan or apply. Repeat the device option for multiple peers
+or select all matching devices.
+.TP
+.BI "\-\-transport " "auto|classic|le"
+Select transports for plan or apply. The default is auto.
+.TP
+.B \-\-create
+Allow creation with complete metadata for one explicit adapter and peer.
+.TP
+.B \-\-trust
+Mark the device trusted during add. Use only for trusted peers.
+.TP
+.BR \-\-dry\-run " | " \-\-commit
+Preview (default) or write for apply, rollback and recover.
+The interactive add command accepts only the preview flag of this pair.
+.SH EXAMPLES
+.EX
+bt-bond-sync inspect \-\-hive ./SYSTEM
+sudo bt-bond-sync partitions
+sudo bt-bond-sync devices nvme0n1p3
+sudo bt-bond-sync add nvme0n1p3 1 \-\-dry\-run
+sudo bt-bond-sync plan \-\-windows\-root /mnt/windows \-\-all
+.EE
+.SH FILES
+.TP
+.I /var/lib/bluetooth/
+Default BlueZ storage.
+.TP
+.I /var/lib/bt-bond-sync/transactions/
+Private journals and backups containing plaintext pairing secrets.
+Preserved on removal and purge.
+.SH EXIT STATUS
+0 for success, 2 for usage or configuration errors, 3 for unavailable
+sources, 4 for invalid hives, 5 for refused imports, 6 for permission
+errors, 7 for transaction failures, 8 for service or mount cleanup
+failures and 9 when recovery is required.
+.SH SECURITY
+Temporary mounts and writes require root. Reading protected stores may
+also require root. When privileged, use a root-owned configuration
+with no group or other write access anywhere in its path.
+Writes require bluetoothd 5.55, 5.64, 5.72, 5.83, 5.85 or 5.88 and
+may interrupt Bluetooth service. Keep an alternative input device ready.
+Protect hive copies and backups. Retain journals until recovery is complete.
+.SH SEE ALSO
+.BR bluetoothctl (1),
+.BR systemctl (1),
+.BR ntfs-3g (8)

@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Prepare unsigned Debian packages in a native Ubuntu container."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import tempfile
+import tomllib
+from contextlib import ExitStack
+
+ROOT = Path(__file__).resolve().parents[1]
+NAME = "bt-bond-sync"
+UPSTREAM = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE", "README.md",
+            "src/*.rs", "tests/cli.rs", "tests/glib_check.py", "tests/trace-preview.sh",
+            "tests/fixtures/README.md", "tests/fixtures/generate.py", "tests/fixtures/SYSTEM"]
+
+
+def run(*args, **kwargs):
+    sp.run(args, check=True, **kwargs)
+
+
+def output(*args, **kwargs):
+    return sp.check_output(args, text=True, **kwargs).strip()
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def archive(directory, dest, epoch):
+    run("tar", "--sort=name", "--owner=0", "--group=0", "--numeric-owner",
+        "--mode=u+rwX,go+rX,go-w", f"--mtime=@{epoch}", "--format=gnu",
+        "-I", "xz -6 -T1", "-cf", dest, "-C", directory.parent, directory.name,
+        env={**os.environ, "LC_ALL": "C"})
+
+
+def check_copyright(tree, expected):
+    sections = (tree / "debian/copyright").read_text().split("\n\n")
+    licenses = {s.splitlines()[0][9:] for s in sections if s.startswith("License: ") and "\n " in s}
+    reviewed = set()
+    for section in sections:
+        if not section.startswith("Files: "):
+            continue
+        holder = re.search(r"^Copyright: (.+)", section, re.M)
+        terms = re.search(r"^License: (.+)", section, re.M)
+        require(holder and terms and not re.search(r"TODO|FIXME|\.\.\.", section),
+                f"Incomplete copyright notice: {section}")
+        for term in re.split(",? and | or ", terms[1]):
+            require(term in licenses, f"Missing license text: {term}")
+        reviewed.update(re.findall(r"vendor/([^/\s]+)/\*(?=\s|$)", section))
+    require("Files: *\n" in "\n".join(sections), "Missing project copyright")
+    require(reviewed == set(expected),
+            f"Review licenses and update debian/copyright: {sorted(reviewed ^ set(expected))}")
+
+
+def vendor(tree, crates):
+    root = tree / "vendor"
+    expected = {p["name"] + "-" + p["version"]: p["checksum"] for p in crates}
+    check_copyright(tree, expected)
+    # Keep the online registry outside both the checkout and the build mount.
+    with tempfile.TemporaryDirectory() as home:
+        run("cargo", "vendor", "--locked", "--versioned-dirs", "--manifest-path",
+            tree / "Cargo.toml", root, cwd=home, stdout=sp.DEVNULL,
+            env={**os.environ, "CARGO_HOME": home, "RUSTUP_TOOLCHAIN": "stable"})
+    require(set(expected) == {p.name for p in root.iterdir()}, "Vendor differs from Cargo.lock")
+    for name, checksum in expected.items():
+        crate = root / name
+        index = crate / ".cargo-checksum.json"
+        info = json.loads(index.read_text())
+        require(info["package"] == checksum, f"Wrong package checksum: {name}")
+        files = info["files"]
+        removed = 0
+        seen = set()
+        for path in crate.rglob("*"):
+            require(not path.is_symlink(), f"Unexpected symlink: {path}")
+            if not path.is_file() or path == index:
+                continue
+            rel = path.relative_to(crate).as_posix()
+            data = path.read_bytes()
+            require(hashlib.sha256(data).hexdigest() == files[rel], f"Checksum mismatch: {path}")
+            if (name in ("winapi-i686-pc-windows-gnu-0.4.0", "winapi-x86_64-pc-windows-gnu-0.4.0")
+                    and re.fullmatch(r"lib/libwinapi_[^/]+\.a", rel)
+                    and data.startswith((b"!<arch>\n", b"INPUT(\nlibwinapi_"))):
+                path.unlink()
+                del files[rel]
+                removed += 1
+            elif (re.search(r"\.(a|lib|dll|exe|so(\.\d+)*|o|obj|wasm|dylib|rlib|class|jar)$", rel, re.I)
+                  or data.startswith((b"\x7fELF", b"!<arch>\n", b"MZ", b"\0asm", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"))):
+                raise SystemExit(f"Review unexpected binary: {path}")
+            else:
+                seen.add(rel)
+        require(seen == set(files), f"Missing files in {name}")
+        if removed:
+            print(f"{name}: removed {removed} Windows libraries/linker scripts")
+        # Normalize optional Cargo metadata across cargo vendor versions.
+        index.write_text(json.dumps({"files": files, "package": checksum}, sort_keys=True, separators=(",", ":")))
+
+
+def upstream(args, work):
+    commit = output("git", "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}")
+    tree = work / "upstream"
+    tree.mkdir()
+    data = sp.check_output(["git", "archive", commit, "--", *UPSTREAM])
+    run("tar", "-xf", "-", "-C", tree, input=data)
+    pkg = tomllib.loads((tree / "Cargo.toml").read_text())["package"]
+    version = pkg["version"]
+    locked = tomllib.loads((tree / "Cargo.lock").read_text())["package"]
+    require(pkg["name"] == NAME and re.fullmatch(r"\d+\.\d+\.\d+", version), "Invalid package/version")
+    require([p["version"] for p in locked if p["name"] == NAME] == [version], "Cargo.lock version mismatch")
+    deb = output("dpkg-parsechangelog", "-SVersion")
+    require(re.fullmatch(re.escape(version) + r"-[1-9]\d*", deb), "Update debian/changelog")
+    tag = "v" + version
+    tags = output("git", "tag", "--points-at", commit, "--list", "v[0-9]*").splitlines()
+    require(not tags or tags == [tag], "Tag and Cargo version differ")
+    if args.release:
+        require(not output("git", "status", "--porcelain"), "Release requires a clean Git tree")
+        require(commit == output("git", "rev-parse", f"refs/tags/{tag}^{{commit}}"), f"Expected {tag}")
+        run("git", "diff", "--exit-code", "--quiet", commit, "HEAD", "--", *UPSTREAM)
+    epoch = os.environ.get("SOURCE_DATE_EPOCH") or output("git", "log", "-1", "--format=%ct", commit, "--", *UPSTREAM)
+    fixture = tree / "tests/fixtures"
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copy(fixture / "generate.py", tmp)
+        run("python3", "generate.py", cwd=tmp)
+        require(digest(Path(tmp) / "SYSTEM") == digest(fixture / "SYSTEM"), "Synthetic fixture mismatch")
+    tree = tree.rename(work / f"{NAME}-{version}")
+    print(f"Upstream {commit}, epoch {epoch}, MSRV {pkg['rust-version']}")
+    return tree, pkg, [p for p in locked if "source" in p], deb, int(epoch)
+
+
+def layer(stack, platform, base, command, *mounts):
+    # Only APT setup runs with networking. Snapshot its result, never the build tree.
+    with tempfile.TemporaryDirectory() as tmp:
+        cid = Path(tmp) / "cid"
+        try:
+            run("docker", "run", "--platform", platform, "--cidfile", cid,
+                "-e", "DEBIAN_FRONTEND=noninteractive", *mounts, base, "sh", "-ec", command)
+            image = output("docker", "commit", cid.read_text().strip())
+        finally:
+            if cid.exists():
+                run("docker", "rm", cid.read_text().strip())
+    stack.callback(run, "docker", "image", "rm", "--no-prune", image)
+    return image
+
+
+def candidates(index, msrv):
+    policy = output("docker", "run", "--rm", "--network=none", index, "sh", "-ec",
+                    r"apt-cache policy rustc cargo $(apt-cache pkgnames | grep -E '^(rustc|cargo)-[0-9]+\.[0-9]+$')")
+    print(policy)
+    versions = []
+    for name, version in re.findall(r"^(rustc(?:-[\d.]+)?):\n.*\n +Candidate: (\S+)", policy, re.M):
+        match = re.match(r"(?:\d+:)?(\d+\.\d+\.\d+)", version)
+        if not match or re.search("beta|nightly|alpha|~rc", version):
+            continue
+        if sp.call(["dpkg", "--compare-versions", match[1], "ge", msrv]) == 0:
+            versions.append((tuple(map(int, match[1].split("."))), name[5:]))
+    return sorted(versions, reverse=True)
+
+
+def select(stack, platform, index, tree, pkg, crates, log):
+    control = tree / "debian/control"
+    rules = tree / "debian/rules"
+    template = control.read_text()
+    makefile = rules.read_text()
+    sources = ", ".join(sorted(p["name"] + "@" + p["version"] for p in crates))
+    for version, suffix in candidates(index, pkg["rust-version"]):
+        path = f"/usr/lib/rust{suffix}/bin:" if suffix else ""
+        release = ".".join(map(str, version))
+        deps = template.replace(" cargo,", f" cargo{suffix},").replace(" rustc,", f" rustc{suffix} (>= {release}),")
+        control.write_text(deps.replace("Homepage:", f"XS-Vendored-Sources-Rust: {sources}\nHomepage:"))
+        rules.write_text(makefile.replace("PATH := ", "PATH := " + path))
+        print(f"Checking rustc{suffix} + cargo{suffix}")
+        try:
+            image = layer(stack, platform, index,
+                          "cd /src && apt-get -y --no-install-recommends build-dep ./",
+                          "-v", f"{control}:/src/debian/control:ro")
+            tools = output("docker", "run", "--rm", "--network=none", image,
+                           "sh", "-ec", f"export PATH={path}/usr/bin:/bin; rustc -V; cargo -V")
+            print(tools)
+            if not tools.startswith(f"rustc {release} ") or not re.search(r"^cargo \d+\.\d+\.\d+ ", tools, re.M):
+                continue
+            offline(image, tree.parent, f"cd {tree.name} && dpkg-buildpackage -Tclean -Tbuild")
+            log.write_text(f"rustc{suffix} cargo{suffix}\n{tools}\n")
+            return image
+        except sp.CalledProcessError:
+            print(f"Failed to install or build with rustc{suffix}")
+    raise SystemExit(f"No installable, tested Rust >= {pkg['rust-version']} for {platform}")
+
+
+def offline(image, directory, command):
+    run("docker", "run", "--rm", "--network=none", "--user", f"{os.getuid()}:{os.getgid()}",
+        "-e", "HOME=/tmp", "-v", f"{directory}:/build", "-w", "/build", image, "sh", "-ec", command)
+
+
+def package(args, stack, work):
+    tree, pkg, crates, deb, epoch = upstream(args, work)
+    platform = "linux/" + args.arch
+    base = args.image or "ubuntu:" + args.suite
+    target = output("docker", "run", "--rm", "--platform", platform, "--network=none", base,
+                    "sh", "-ec", '. /etc/os-release; echo "$ID $VERSION_CODENAME $VERSION_ID $(dpkg --print-architecture)"')
+    distro, suite, release, arch = target.split()
+    require((distro, suite, arch) == ("ubuntu", args.suite, args.arch), f"Wrong target: {target}")
+    version = f"{deb}~ppa{args.ppa}~{release}~{suite}"
+    run("dpkg", "--compare-versions", version, "lt", deb)
+    if args.previous:
+        run("dpkg", "--compare-versions", version, "gt", args.previous)
+    dest = ROOT / "dist" / suite / arch / version
+    require(not dest.exists(), f"Output exists: {dest}")
+    print(target, version)
+    source = work / "source"
+    source.mkdir()
+    prefix = f"{NAME}_{pkg['version']}.orig"
+    archive(tree, source / (prefix + ".tar.xz"), epoch)
+    for name in ("control", "changelog", "copyright", "rules", "watch", "README.source",
+                 "cargo-config.toml", "source/format", "tests/control", "tests/smoke",
+                 "bt-bond-sync.1", "bt-bond-sync.docs", "bt-bond-sync.manpages"):
+        destfile = tree / "debian" / name
+        destfile.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(Path("debian") / name, destfile)
+    changelog = tree / "debian/changelog"
+    changelog.write_text(changelog.read_text().replace(f"({deb}) UNRELEASED", f"({version}) {suite}", 1))
+    require(output("dpkg-parsechangelog", "-SVersion", cwd=tree) == version, "Expected UNRELEASED changelog")
+    vendor(tree, crates)
+    archive(tree / "vendor", source / (prefix + "-vendor.tar.xz"), epoch)
+    tree = tree.rename(source / tree.name)
+    index = layer(stack, platform, base, "apt-get -o APT::Update::Error-Mode=any update")
+    image = select(stack, platform, index, tree, pkg, crates, work / "toolchain.txt")
+    if args.command == "prepare":
+        offline(image, source, f"cd {tree.name} && debian/rules clean")
+    else:
+        offline(image, source, f"cd {tree.name} && dpkg-buildpackage -S -sa -us -uc")
+        shutil.rmtree(tree)
+    if args.command in ("build", "check"):
+        binary = work / "binary"
+        binary.mkdir()
+        offline(image, work, """cd binary
+dpkg-source --no-copy -x ../source/*.dsc rebuild
+cd rebuild
+dpkg-buildpackage -b -us -uc
+debian/rules clean
+test ! -e debian/cargo-home && test ! -e debian/cargo-target""")
+        if args.command == "check":
+            run("docker", "run", "--rm", "-v", f"{source}:/out/source:ro",
+                "-v", f"{binary}:/out/binary:ro", "-w", "/out/binary/rebuild",
+                "-v", f"{ROOT}/scripts/check-deb:/check:ro", index, "sh", "/check")
+        shutil.rmtree(binary / "rebuild")
+    dest.mkdir(parents=True)
+    for name in ["source", "binary", "toolchain.txt"]:
+        if (work / name).exists():
+            (work / name).rename(dest / name)
+    with (dest / "SHA256SUMS").open("w") as f:
+        for file in sorted(dest.glob("*/*")):
+            if file.is_file():
+                print(digest(file), file.relative_to(dest), file=f)
+    print(dest)
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    os.umask(0o022)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["prepare", "source", "build", "check"])
+    parser.add_argument("--suite", required=True)
+    parser.add_argument("--arch", default=output("dpkg", "--print-architecture"), choices=["amd64", "arm64"])
+    parser.add_argument("--image", help="trusted clean Ubuntu base image (default ubuntu:SUITE)")
+    parser.add_argument("--ref", default="HEAD", help="upstream Git commit or tag")
+    parser.add_argument("--release", action="store_true", help="require clean tree and upstream tag")
+    parser.add_argument("--ppa", type=int, default=1)
+    parser.add_argument("--previous", help="last uploaded Debian version, must be lower")
+    args = parser.parse_args()
+    require(args.ppa > 0 and re.fullmatch("[a-z]+", args.suite), "Invalid PPA revision or suite")
+    require(os.getuid() != 0, "Run as a non-root user with Docker access")
+    (ROOT / "dist").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / "dist") as tmp, ExitStack() as stack:
+        package(args, stack, Path(tmp))

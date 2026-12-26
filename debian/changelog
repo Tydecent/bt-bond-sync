@@ -1,0 +1,5 @@
+bt-bond-sync (0.1.0-1) UNRELEASED; urgency=medium
+
+  * Initial packaging for Ubuntu with offline Rust dependencies.
+
+ -- Tydecent <smart100430@163.com>  Sat, 26 Dec 2026 10:00:00 +0800

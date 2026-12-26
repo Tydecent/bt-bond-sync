@@ -638,11 +638,13 @@ mod tests {
                     .replace("0x0807060504030201", "72623859790382856")
                     .as_bytes()
         );
+        let spawn = crate::TEST_SPAWN.write().unwrap();
         let mut child = Command::new("python3")
             .arg("tests/glib_check.py")
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
+        drop(spawn);
         child.stdin.take().unwrap().write_all(&bytes).unwrap();
         assert!(child.wait().unwrap().success());
     }

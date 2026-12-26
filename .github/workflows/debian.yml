@@ -1,0 +1,40 @@
+name: Debian
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "37 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - suite: resolute
+            arch: amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - name: Build and test unsigned packages
+        shell: bash
+        run: |
+          mkdir -p dist/logs
+          PYTHONUNBUFFERED=1 ./scripts/package check --suite ${{ matrix.suite }} --arch ${{ matrix.arch }} 2>&1 | tee dist/logs/build.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: debian-${{ matrix.suite }}-${{ matrix.arch }}
+          path: |
+            dist/logs/
+            dist/${{ matrix.suite }}/

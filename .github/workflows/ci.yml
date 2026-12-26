@@ -1,6 +1,9 @@
 name: CI
 
 on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
   pull_request:
   push:
     branches: [main]
@@ -15,9 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ["1.95.0", stable]
-    env:
-      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+        toolchain: [msrv, stable]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -30,6 +31,14 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
+          if [[ '${{ matrix.toolchain }}' == msrv ]]; then
+            RUSTUP_TOOLCHAIN=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
+          else
+            RUSTUP_TOOLCHAIN=stable
+            rustup update stable --no-self-update
+          fi
+          export RUSTUP_TOOLCHAIN
+          echo "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" >> "$GITHUB_ENV"
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
           rustc --version
           cargo --version

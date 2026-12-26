@@ -773,6 +773,7 @@ mod tests {
     const Q: &str = "22:33:44:55:66:88";
     const BEFORE:&[u8]=b"# keep\r\n[General]\r\nAlias=test\r\nSupportedTechnologies=BR/EDR;\r\n[LinkKey]\r\nKey=101112131415161718191A1B1C1D1E1F\r\nType=5\r\nPINLength=0\r\n";
     struct Lab {
+        _guard: std::sync::RwLockReadGuard<'static, ()>,
         store: BluezStore,
         home: File,
     }
@@ -797,7 +798,11 @@ mod tests {
         fn open(path: &Path) -> Self {
             let store = BluezStore::open(&path.join("bluez"), Some("5.85".into())).unwrap();
             let home = File::open(path.join("transactions")).unwrap();
-            Self { store, home }
+            Self {
+                _guard: crate::TEST_SPAWN.read().unwrap(),
+                store,
+                home,
+            }
         }
         fn file(&self, p: &str) -> PathBuf {
             self.store.path.join(A).join(p).join("info")
@@ -1086,19 +1091,21 @@ mod tests {
     fn kill_mid_batch() {
         const ENV: &str = "BT_SYNTHETIC_CRASH_LAB";
         if let Some(path) = std::env::var_os(ENV) {
-            let l = Lab::open(Path::new(&path));
+            let l = Lab::new(Path::new(&path));
             FAULT.set("kill");
             l.apply(&Fake::default()).unwrap();
             panic!("expected SIGKILL");
         }
         let t = tempfile::tempdir().unwrap();
-        let l = Lab::new(t.path());
-        let status = Command::new(std::env::current_exe().unwrap())
+        let spawn = crate::TEST_SPAWN.write().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "transaction::tests::kill_mid_batch"])
             .env(ENV, t.path())
-            .status()
+            .spawn()
             .unwrap();
-        assert_eq!(status.signal(), Some(9));
+        drop(spawn);
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        let l = Lab::open(t.path());
         assert!(fs::read(l.file(P)).unwrap() != BEFORE);
         assert!(fs::read(l.file(Q)).unwrap() == BEFORE);
         let id = l.txn();

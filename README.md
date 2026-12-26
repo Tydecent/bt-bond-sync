@@ -8,16 +8,36 @@
 
 目标环境为使用 systemd 和 BlueZ 的 Ubuntu，内核需提供 Linux 5.6 引入的 `openat2`，并挂载 `/proc`。写入支持 **BlueZ 5.55、5.64、5.72、5.83、5.85、5.88**。可先运行 `bluetoothd --version` 核对版本。
 
-在已安装 [rustup](https://rustup.rs/) 的环境中，从项目根目录构建。仓库的 `rust-toolchain.toml` 指定 Rust 1.95.0。
+### 从源码安装
+
+在已安装 [rustup](https://rustup.rs/) 的环境中，从项目根目录构建。开发工具链跟踪最新稳定版，`Cargo.toml` 的 `rust-version` 只表示最低支持版本。
 
 ```bash
-sudo apt install build-essential bluez util-linux ntfs-3g
+sudo apt install build-essential bluez systemd util-linux mount ntfs-3g
+rustup update stable
 cargo build --locked --release
 sudo install -o root -g root -m 0755 target/release/bt-bond-sync /usr/local/bin/bt-bond-sync
 bt-bond-sync --help
 ```
 
 也可以从项目目录直接运行 `./target/release/bt-bond-sync`。临时挂载、提交和恢复写入需要相应的 root 权限。
+
+### 本地 Debian 包
+
+运行需要 BlueZ、systemd 和 util-linux（提供 `lsblk`）。建议安装 `mount` 和 `ntfs-3g`，以支持分区探测和临时只读挂载。仅用 SYSTEM 副本时不需要挂载。
+
+在已安装 Docker、可用普通用户运行容器的 Ubuntu 上，从 Git 提交构建。先按[打包手册](docs/packaging.md)准备环境。下面以 Ubuntu 26.04 amd64 为例，安装时请只选择与系统和架构匹配的一个包。项目尚未提供公开 PPA。
+
+```bash
+./scripts/package check --suite resolute --arch amd64
+ls dist/resolute/amd64/*/binary/*.deb
+read -r -p '要安装或升级的 .deb 路径（以 ./ 或 / 开头） ' deb
+sudo apt install "$deb"
+type -a bt-bond-sync
+/usr/bin/bt-bond-sync --version
+```
+
+升级时用相同的安装命令选择更高版本。手动安装的 `/usr/local/bin/bt-bond-sync` 可能在 PATH 中优先，APT 不会移除它。卸载用 `sudo apt remove bt-bond-sync`。普通卸载和 `sudo apt purge bt-bond-sync` 都保留运行时生成的敏感备份。先完成必要的恢复，确认不再需要回滚后，再由管理员按本机数据销毁策略清理事务目录和额外副本。
 
 ## 导入一个设备
 

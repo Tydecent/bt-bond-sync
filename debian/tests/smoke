@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+bin=/usr/bin/bt-bond-sync
+"$bin" --help
+version=$(dpkg-query -W -f='${Version}' bt-bond-sync)
+test "$("$bin" --version)" = "bt-bond-sync ${version%%-*}"
+store=$(mktemp -d)
+trap 'rmdir "$store"' EXIT
+inspect() {
+    "$bin" inspect --hive tests/fixtures/SYSTEM --bluez-dir "$store" "$@" 2>&1
+}
+inventory=$(inspect)
+echo "$inventory" | grep -q ControlSet002
+echo "$inventory" | grep -q 'classic+le'
+explicit=$(inspect --control-set 1)
+echo "$explicit" | grep -q 'AA:11:22:33:44:55'

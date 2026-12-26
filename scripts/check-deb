@@ -1,0 +1,48 @@
+#!/bin/sh
+# Internal to scripts/package. Only run in its disposable installation container.
+set -eu
+test -f /.dockerenv && test -f /out/binary/rebuild/debian/tests/smoke || exit 2
+export DEBIAN_FRONTEND=noninteractive
+printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
+chmod 755 /usr/sbin/policy-rc.d
+apt-get install -y --no-install-recommends lintian man-db
+setpriv --reuid=nobody --regid=nogroup --clear-groups env HOME=/tmp \
+    lintian --pedantic /out/source/*.changes /out/binary/*.changes
+
+set -- /out/binary/bt-bond-sync_*.deb
+test "$#" = 1
+dpkg-deb --info "$1"
+dpkg-deb --contents "$1"
+dpkg-deb -R "$1" /tmp/prior
+cd /tmp/prior
+find . -type f | sort > /tmp/contents
+diff -u - /tmp/contents <<'FILES'
+./DEBIAN/control
+./DEBIAN/md5sums
+./usr/bin/bt-bond-sync
+./usr/share/doc/bt-bond-sync/README.md.gz
+./usr/share/doc/bt-bond-sync/changelog.Debian.gz
+./usr/share/doc/bt-bond-sync/copyright
+./usr/share/man/man1/bt-bond-sync.1.gz
+FILES
+test -z "$(find . -type l -o -perm /6000)"
+# Exercise a real dpkg upgrade without publishing or requiring an older release.
+sed -i '/^Version:/s/$/~test/' DEBIAN/control
+dpkg-deb --build . /tmp/prior.deb
+cd /out/binary/rebuild
+apt-get install -y --no-install-recommends /tmp/prior.deb
+dpkg -i "$1"
+test "$(dpkg-query -W -f='${Version}' bt-bond-sync)" = "$(dpkg-deb -f "$1" Version)"
+test "$(stat -c %a /usr/bin/bt-bond-sync)" = 755
+man -w bt-bond-sync
+setpriv --reuid=nobody --regid=nogroup --clear-groups debian/tests/smoke
+test ! -e /var/lib/bt-bond-sync
+install -d -m700 /var/lib/bt-bond-sync/transactions
+touch /var/lib/bt-bond-sync/transactions/sentinel
+dpkg --remove bt-bond-sync
+test ! -e /usr/bin/bt-bond-sync
+test -f /var/lib/bt-bond-sync/transactions/sentinel
+dpkg -i "$1"
+dpkg --purge bt-bond-sync
+test ! -e /usr/bin/bt-bond-sync
+test -f /var/lib/bt-bond-sync/transactions/sentinel

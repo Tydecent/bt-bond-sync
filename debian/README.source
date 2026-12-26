@@ -1,0 +1,29 @@
+This non-native source package has two orig components. From the Git
+checkout run ./scripts/package check --suite resolute as an unprivileged
+Docker user. See docs/packaging.md in the repository for release steps.
+The generated .dsc already contains concrete Build-Depends and needs no
+Git checkout, network, rustup or Cargo registry cache to build.
+
+The main tarball contains only selected upstream Git files. The SYSTEM
+fixture is verified against its MIT-licensed generator. The vendor tarball
+contains cargo vendor --locked --versioned-dirs output. In the 0.4.0
+winapi-i686-pc-windows-gnu and winapi-x86_64-pc-windows-gnu crates only,
+lib/libwinapi_*.a contains Windows-only ar archives and their INPUT linker
+scripts. The crates' build.rs selects them only for those Windows targets.
+Remove those files and just their entries in the files map. Keep the
+original package checksum from Cargo.lock and all remaining file hashes.
+The .fst files under unicode-ident are test data, not object code.
+Review new binaries and the license texts and source headers of changed
+crates before updating the version-specific Files entries in copyright.
+
+To rebuild, use dpkg-source -x on the .dsc with both orig files beside it.
+Install its build dependencies and run dpkg-buildpackage -b -us -uc as
+a non-root user in the extracted directory. The rules use the selected
+Ubuntu Cargo directly to keep Cargo.lock frozen and check the generated
+XS-Vendored-Sources-Rust with dh-cargo-tools. Static-Built-Using tracks
+the source package providing libstd. Other Rust and bundled C sources
+(including BLAKE3) are contained in this source package.
+
+dh_clean excludes vendor because Cargo.toml.orig is checksummed source.
+The package has no maintainer scripts. Both remove and purge leave private
+transaction data under /var/lib/bt-bond-sync untouched.
